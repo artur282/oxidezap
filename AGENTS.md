@@ -44,3 +44,17 @@ Rules:
 - Reinstalling with `curl -fsSL https://ix.dev/blaze | sh` follows the stable
   channel; a pinned version needs `--version 0.YYYYMMDD.N`. Check release
   assets for an `x86_64-unknown-linux-gnu` build before upgrading.
+
+## GUI QA
+
+For desktop-app testing on this Linux machine, always use the
+`computer-use-linux` MCP instead of screenshots or blind clicks.
+
+Workflow:
+
+1. `get_app_state({ app_name_or_bundle_identifier, include_screenshot: false, max_tree_bytes: 0 })` → snapshot_id.
+2. `get_tree_page({ snapshot_id, query })` to locate controls by name or role.
+3. `list_windows` / `activate_window` before targeted keyboard input.
+4. Act with `element_index` + `snapshot_id`: click, type_text, perform_action, set_value. Use `press_key` for Enter/Escape.
+5. Verify with a fresh `get_app_state`; check the resulting tree node, not just `ok`.
+6. Screenshots only for canvas, games, or other accessibility-free surfaces.
