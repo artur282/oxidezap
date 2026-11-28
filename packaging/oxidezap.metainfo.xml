@@ -30,6 +30,13 @@
     <binary>oxidezap</binary>
   </provides>
   <releases>
+    <release version="0.1.2" date="2026-11-28">
+      <description>
+        <p>Window-manager close handling, verified overlay geometry, GIF paste,
+        WebRTC capability reporting with a calling launcher, and call permission
+        fixes.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-11-06">
       <description>
         <p>Initial release.</p>
