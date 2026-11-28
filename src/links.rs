@@ -102,6 +102,37 @@ pub fn open_external(url: &str) {
     }
 }
 
+/// What to do when a page asks WebKit for a new window. A new window would be
+/// an unmanaged WebView without the app's permission, download and geometry
+/// handlers, so the policy must always cancel it and act on the existing view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NewWindowAction {
+    Ignore,
+    LoadInView(String),
+    OpenExternal(String),
+}
+
+pub fn new_window_action(raw: &str) -> NewWindowAction {
+    let raw = raw.trim();
+    if is_internal_url(raw) {
+        return NewWindowAction::Ignore;
+    }
+    match classify(raw) {
+        LinkAction::Allow => {
+            let Ok(url) = Url::parse(raw) else {
+                return NewWindowAction::Ignore;
+            };
+            if matches!(url.scheme(), "http" | "https") {
+                NewWindowAction::LoadInView(raw.to_string())
+            } else {
+                NewWindowAction::Ignore
+            }
+        }
+        LinkAction::External(url) => NewWindowAction::OpenExternal(url),
+        LinkAction::WhatsApp(url) => NewWindowAction::LoadInView(url),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,5 +198,38 @@ mod tests {
     fn malformed_urls_do_not_crash() {
         assert_eq!(classify(""), LinkAction::Allow);
         assert_eq!(classify("not a url"), LinkAction::Allow);
+    }
+
+    #[test]
+    fn new_windows_are_canceled_instead_of_creating_unmanaged_views() {
+        assert_eq!(
+            new_window_action("https://flows.whatsapp.net/flows/cache_management/"),
+            NewWindowAction::Ignore
+        );
+        assert_eq!(
+            new_window_action("blob:https://web.whatsapp.com/1234"),
+            NewWindowAction::Ignore
+        );
+        assert_eq!(new_window_action("not a url"), NewWindowAction::Ignore);
+    }
+
+    #[test]
+    fn new_windows_are_handled_in_the_existing_view() {
+        assert_eq!(
+            new_window_action("https://web.whatsapp.com/send?phone=5491100000000"),
+            NewWindowAction::LoadInView(
+                "https://web.whatsapp.com/send?phone=5491100000000".to_string()
+            )
+        );
+        assert_eq!(
+            new_window_action("whatsapp://send?phone=5491100000000"),
+            NewWindowAction::LoadInView(
+                "https://web.whatsapp.com/send?phone=5491100000000".to_string()
+            )
+        );
+        assert_eq!(
+            new_window_action("https://example.com/article"),
+            NewWindowAction::OpenExternal("https://example.com/article".to_string())
+        );
     }
 }

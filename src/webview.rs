@@ -2776,9 +2776,6 @@ fn connect_webview_signals(
     let policy_account = account_id.to_string();
     let policy_events = events.clone();
     webview.connect_decide_policy(move |webview, decision, decision_type| {
-        if decision_type != PolicyDecisionType::NavigationAction {
-            return false;
-        }
         let Some(navigation) = decision.downcast_ref::<NavigationPolicyDecision>() else {
             return false;
         };
@@ -2791,6 +2788,30 @@ fn connect_webview_signals(
         let Some(uri) = request.uri().map(|uri| uri.to_string()) else {
             return false;
         };
+        if decision_type == PolicyDecisionType::NewWindowAction {
+            // A default WebKit window has none of the app's permission,
+            // download or X11 geometry handlers, so always cancel it here.
+            match links::new_window_action(&uri) {
+                links::NewWindowAction::Ignore => {
+                    debug!(%uri, "canceled a WhatsApp new-window request");
+                }
+                links::NewWindowAction::LoadInView(url) => {
+                    debug!(%uri, "opened a WhatsApp new-window request in the account view");
+                    let _ = policy_events.send(GtkEvent::WhatsAppUrl {
+                        account_id: policy_account.clone(),
+                        url,
+                    });
+                }
+                links::NewWindowAction::OpenExternal(url) => {
+                    let _ = policy_events.send(GtkEvent::OpenExternal { url });
+                }
+            }
+            decision.ignore();
+            return true;
+        }
+        if decision_type != PolicyDecisionType::NavigationAction {
+            return false;
+        }
         if links::is_internal_url(&uri) {
             debug!(%uri, "allowed an internal WhatsApp navigation");
             decision.use_();
@@ -2818,34 +2839,22 @@ fn connect_webview_signals(
         }
     });
 
-    let create_account = account_id.to_string();
-    let create_events = events.clone();
-    webview.connect_create(move |webview, action| {
-        let request = action.request()?;
-        let uri = request.uri().map(|uri| uri.to_string())?;
-        if links::is_internal_url(&uri) {
-            debug!(%uri, "ignored an internal WhatsApp popup");
-            return None;
-        }
-        match links::classify(&uri) {
-            LinkAction::Allow => {
-                webview.load_uri(&uri);
-            }
-            LinkAction::External(url) => {
-                let _ = create_events.send(GtkEvent::OpenExternal { url });
-            }
-            LinkAction::WhatsApp(url) => {
-                let _ = create_events.send(GtkEvent::WhatsAppUrl {
-                    account_id: create_account.clone(),
-                    url: url.clone(),
-                });
-                webview.load_uri(&url);
-            }
-        }
+    // New-window policy above cancels unmanaged popups before WebKit asks for
+    // a view. This handler is only a fallback for a request that reaches the
+    // create signal without a policy decision; returning the same view would
+    // replace the chat, so let WebKit keep its default behavior without also
+    // navigating the current page.
+    webview.connect_create(move |_webview, action| {
+        let uri = action.request()?.uri().map(|uri| uri.to_string());
+        debug!(
+            ?uri,
+            "WebKit requested a new WebView without a window policy"
+        );
         None
     });
 
     let permission_window = parent_window;
+    let media_permissions = Rc::new(RefCell::new(MediaPermissionState::default()));
     webview.connect_permission_request(move |webview, request| {
         let origin = webview.uri().map(|uri| uri.to_string());
         let kind = if request
