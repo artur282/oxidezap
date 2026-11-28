@@ -69,6 +69,12 @@ pub enum ConnectionState {
 pub struct ConnectionReport {
     pub state: ConnectionState,
     pub login_page: bool,
+    /// Whether the browser exposes `RTCPeerConnection`. `None` until the page
+    /// reports it; a WebKit build without WebRTC cannot place WhatsApp calls.
+    pub webrtc_available: Option<bool>,
+    /// Whether the browser exposes `SharedArrayBuffer`. WhatsApp's calling
+    /// gating requires it in addition to WebRTC and `Atomics`.
+    pub shared_array_buffer: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -1375,10 +1381,11 @@ fn apply_user_stylesheets(
 const CONNECTION_MESSAGE_HANDLER: &str = "oxidezapConnection";
 const CONNECTION_POLL_PLACEHOLDER: &str = "__OXIDEZAP_CONNECTION_POLL_MS__";
 
-/// Reports the browser's online state and whether the QR login screen is
-/// showing. User scripts are injected by WebKit itself, so the page CSP does
-/// not block them. The script deliberately reads only `navigator.onLine` and
-/// a short list of known QR containers; it does not inspect chat content.
+/// Reports the browser's online state, whether the QR login screen is showing,
+/// and whether WebRTC is exposed for WhatsApp calls. User scripts are injected
+/// by WebKit itself, so the page CSP does not block them. The script deliberately
+/// reads only `navigator.onLine`, a short list of known QR containers, and the
+/// type of `RTCPeerConnection`; it does not inspect chat content.
 ///
 /// The interval is a recursive timeout instead of `setInterval` so the native
 /// side can change it without reloading the page. Battery saver raises it from
@@ -1408,7 +1415,9 @@ const CONNECTION_SCRIPT: &str = r#"
   function report() {
     var online = navigator.onLine === false ? "0" : "1";
     var login = loginPage() ? "1" : "0";
-    var payload = "online=" + online + "&login=" + login;
+    var rtc = typeof RTCPeerConnection === "function" ? "1" : "0";
+    var sab = typeof SharedArrayBuffer === "function" ? "1" : "0";
+    var payload = "online=" + online + "&login=" + login + "&rtc=" + rtc + "&sab=" + sab;
     if (payload === last) return;
     last = payload;
     try {
@@ -1492,6 +1501,8 @@ fn connect_connection_script(
 fn parse_connection_report(message: &str) -> Option<ConnectionReport> {
     let mut state = None;
     let mut login_page = None;
+    let mut webrtc_available = None;
+    let mut shared_array_buffer = None;
     for part in message.split('&') {
         let Some((key, value)) = part.split_once('=') else {
             continue;
@@ -1501,12 +1512,18 @@ fn parse_connection_report(message: &str) -> Option<ConnectionReport> {
             ("online", "1") => state = Some(ConnectionState::Online),
             ("login", "0") => login_page = Some(false),
             ("login", "1") => login_page = Some(true),
+            ("rtc", "0") => webrtc_available = Some(false),
+            ("rtc", "1") => webrtc_available = Some(true),
+            ("sab", "0") => shared_array_buffer = Some(false),
+            ("sab", "1") => shared_array_buffer = Some(true),
             _ => {}
         }
     }
     Some(ConnectionReport {
         state: state?,
         login_page: login_page?,
+        webrtc_available,
+        shared_array_buffer,
     })
 }
 
@@ -4212,17 +4229,21 @@ mod tests {
     #[test]
     fn parses_browser_connection_reports() {
         assert_eq!(
-            parse_connection_report("online=1&login=0"),
+            parse_connection_report("online=1&login=0&rtc=1&sab=1"),
             Some(ConnectionReport {
                 state: ConnectionState::Online,
                 login_page: false,
+                webrtc_available: Some(true),
+                shared_array_buffer: Some(true),
             })
         );
         assert_eq!(
-            parse_connection_report("online=0&login=1"),
+            parse_connection_report("online=0&login=1&rtc=0&sab=0"),
             Some(ConnectionReport {
                 state: ConnectionState::Offline,
                 login_page: true,
+                webrtc_available: Some(false),
+                shared_array_buffer: Some(false),
             })
         );
         assert_eq!(
@@ -4230,12 +4251,27 @@ mod tests {
             Some(ConnectionReport {
                 state: ConnectionState::Online,
                 login_page: true,
+                webrtc_available: None,
+                shared_array_buffer: None,
             })
         );
         assert_eq!(parse_connection_report("online=1"), None);
         assert_eq!(parse_connection_report("login=0"), None);
         assert_eq!(parse_connection_report("online=2&login=0"), None);
         assert_eq!(parse_connection_report(""), None);
+    }
+
+    #[test]
+    fn reports_missing_webrtc_support() {
+        let report = parse_connection_report("online=1&login=0&rtc=0&sab=0").unwrap();
+        assert_eq!(report.webrtc_available, Some(false));
+    }
+
+    #[test]
+    fn reports_missing_shared_array_buffer_with_webrtc_present() {
+        let report = parse_connection_report("online=1&login=0&rtc=1&sab=0").unwrap();
+        assert_eq!(report.webrtc_available, Some(true));
+        assert_eq!(report.shared_array_buffer, Some(false));
     }
 
     #[test]

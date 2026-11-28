@@ -1159,6 +1159,8 @@ pub struct AppModel {
     last_dnd_check: Instant,
     last_dnd_active: bool,
     last_dnd_status: String,
+    /// Missing calling APIs are reported once per session, not on every poll.
+    calls_unavailable_reported: bool,
     /// Last kernel power-source read. Battery changes resolve on the next poll.
     last_power_check: Instant,
     power: PowerState,
@@ -1277,6 +1279,7 @@ impl AppModel {
             last_dnd_check: Instant::now(),
             last_dnd_active,
             last_dnd_status: String::new(),
+            calls_unavailable_reported: false,
             last_power_check: Instant::now(),
             power,
             performance,
@@ -2323,8 +2326,33 @@ impl AppModel {
                     %account_id,
                     online,
                     login_page = report.login_page,
+                    webrtc = ?report.webrtc_available,
+                    sab = ?report.shared_array_buffer,
                     "browser connection report"
                 );
+                let calls_unavailable = report.webrtc_available == Some(false)
+                    || report.shared_array_buffer == Some(false);
+                if calls_unavailable && !self.calls_unavailable_reported {
+                    self.calls_unavailable_reported = true;
+                    warn!(
+                        %account_id,
+                        webrtc = ?report.webrtc_available,
+                        sab = ?report.shared_array_buffer,
+                        "WebKit lacks a calling API; WhatsApp voice and video calls are unavailable"
+                    );
+                    self.errors.record(
+                        DiagnosticLevel::Warning,
+                        "Voice and video calls are unavailable: this WebKitGTK build lacks WebRTC or SharedArrayBuffer support",
+                    );
+                    if notify::notifications_allowed(&self.settings, SystemTime::now()) {
+                        let content = self.notification_policy().system(
+                            self.locked,
+                            t!("Calls unavailable"),
+                            t!("Calls need WebRTC and SharedArrayBuffer support in WebKitGTK. This system build does not expose them."),
+                        );
+                        notify::notify_content(content, Some(&self.paths.runtime_icon()));
+                    }
+                }
                 let decision = self
                     .connection
                     .entry(account_id.clone())

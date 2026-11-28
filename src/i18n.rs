@@ -399,6 +399,11 @@ const SPANISH_KEYS: &[(&str, &str)] = &[
         "Cache cleared ({freed} freed). The WhatsApp session was kept.",
         "Caché borrada ({freed} liberados). Se conservó la sesión de WhatsApp.",
     ),
+    (
+        "Calls need WebRTC and SharedArrayBuffer support in WebKitGTK. This system build does not expose them.",
+        "Las llamadas necesitan soporte WebRTC y SharedArrayBuffer en WebKitGTK. Esta compilación del sistema no los expone.",
+    ),
+    ("Calls unavailable", "Llamadas no disponibles"),
     ("Cancel", "Cancelar"),
     ("Cancelled", "Cancelada"),
     ("Change password", "Cambiar contraseña"),
@@ -2047,6 +2052,10 @@ fn spanish_translation(key: &str) -> Option<&'static str> {
         "Cache cleared ({freed} freed). The WhatsApp session was kept." => {
             Some("Caché borrada ({freed} liberados). Se conservó la sesión de WhatsApp.")
         }
+        "Calls need WebRTC and SharedArrayBuffer support in WebKitGTK. This system build does not expose them." => {
+            Some("Las llamadas necesitan soporte WebRTC y SharedArrayBuffer en WebKitGTK. Esta compilación del sistema no los expone.")
+        }
+        "Calls unavailable" => Some("Llamadas no disponibles"),
         "Cancel" => Some("Cancelar"),
         "Cancelled" => Some("Cancelada"),
         "Change password" => Some("Cambiar contraseña"),

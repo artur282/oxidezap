@@ -289,6 +289,15 @@ fn parse_dnd(value: &str) -> Result<DndMode, String> {
 fn main() -> Result<()> {
     restrict_process_umask();
 
+    // WhatsApp Web's calling stack needs SharedArrayBuffer. JavaScriptCore
+    // exposes it only when this option is enabled; pages still need COOP/COEP
+    // isolation, which web.whatsapp.com already provides.
+    // SAFETY: called at the start of main, before any thread or WebKit process
+    // exists, so no other code can observe a changing environment.
+    unsafe {
+        std::env::set_var("JSC_useSharedArrayBuffer", "true");
+    }
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cli = match Cli::parse(&args) {
         Ok(cli) => cli,
