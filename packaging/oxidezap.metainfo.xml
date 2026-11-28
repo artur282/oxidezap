@@ -30,6 +30,12 @@
     <binary>oxidezap</binary>
   </provides>
   <releases>
+    <release version="0.1.5" date="2026-11-28">
+      <description>
+        <p>Sound stickers now accept MP4, GIF and common image formats with optional
+        audio, converted with ffmpeg and encoded as AAC for reliable playback.</p>
+      </description>
+    </release>
     <release version="0.1.4" date="2026-11-28">
       <description>
         <p>Sound stickers: create and send stickers with audio from WhatsApp Web,

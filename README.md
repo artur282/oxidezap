@@ -24,7 +24,7 @@ OxideZap is an open-source **WhatsApp Web desktop client for Linux**. It gives W
 
 The native shell is written in **Rust** and rendered with **[GPUI](https://gpui.rs)**, the GPU-accelerated UI framework behind [Zed](https://zed.dev). The WhatsApp Web page itself runs in **WebKitGTK**, the web engine already shipped by most Linux distributions. There is no Electron, no bundled Chromium, and no Node.js runtime. OxideZap can also create and send sound stickers from a video, GIF or image directly in WhatsApp Web.
 
-OxideZap is early-stage software. Version 0.1.4 implements the features described below, but the project is still young and Linux with X11 or XWayland is the only supported platform.
+OxideZap is early-stage software. Version 0.1.5 implements the features described below, but the project is still young and Linux with X11 or XWayland is the only supported platform.
 
 ## Why GPUI?
 
@@ -206,7 +206,7 @@ update-desktop-database ~/.local/share/applications
 Each release publishes `oxidezap-vVERSION-x86_64.flatpak`. The bundle targets the GNOME 51 runtime and exports the desktop entry, icon, AppStream metadata, and the `whatsapp://` handler.
 
 ```bash
-flatpak install --user ./oxidezap-v0.1.4-x86_64.flatpak
+flatpak install --user ./oxidezap-v0.1.5-x86_64.flatpak
 # If the desktop did not register the handler automatically:
 xdg-mime default io.github.artur282.OxideZap.desktop x-scheme-handler/whatsapp
 flatpak run io.github.artur282.OxideZap
@@ -247,10 +247,10 @@ Each release publishes `oxidezap-vVERSION-x86_64.AppImage`. It bundles the Oxide
 On top of the [system requirements](#requirements), the AppImage needs glibc 2.39 or newer (it is built on Ubuntu 24.04) and FUSE support to mount it: a `/dev/fuse` device and a setuid `fusermount`/`fusermount3` helper (`fuse3` on Ubuntu 24.04). The pinned static runtime does not need `libfuse2`. Without FUSE, use the runtime's extract-and-run flag:
 
 ```bash
-chmod +x oxidezap-v0.1.4-x86_64.AppImage
-./oxidezap-v0.1.4-x86_64.AppImage
+chmod +x oxidezap-v0.1.5-x86_64.AppImage
+./oxidezap-v0.1.5-x86_64.AppImage
 # or, without FUSE:
-./oxidezap-v0.1.4-x86_64.AppImage --appimage-extract-and-run
+./oxidezap-v0.1.5-x86_64.AppImage --appimage-extract-and-run
 ```
 
 `AppRun` checks the dynamic linker before starting and prints the package names to install when WebKitGTK, GTK 3, or another required library is missing. To integrate the AppImage with the desktop and the `whatsapp://` handler, use AppImageLauncher or extract the desktop entry and icon with `--appimage-extract` and install them manually. There is no uninstall step: remove the AppImage file. Settings and accounts remain in the native paths under `~/.config/oxidezap/` and `~/.local/share/oxidezap/`.
@@ -363,7 +363,7 @@ Every action is forwarded to the running instance over the local single-instance
 `--status` prints stable `key: value` lines:
 
 ```text
-version: 0.1.4
+version: 0.1.5
 running: true
 accounts: 2
 active_account: 8a4e...
@@ -681,6 +681,7 @@ CI validates the Flatpak manifest, desktop entries, AppStream metadata, and shel
 - [x] v0.1.2: window-manager close policy, overlay geometry fix, GIF paste, WebRTC capability reporting and launcher, and call permission fixes
 - [x] v0.1.3: Flatpak release compose fixed so the release workflow publishes all three artifacts
 - [x] v0.1.4: sound stickers created and sent from WhatsApp Web, with a direct mode for pre-converted media
+- [x] v0.1.5: sound stickers accept MP4, GIF and images with optional audio, converted with ffmpeg and encoded as AAC
 - [x] Distribution packaging: Flatpak and AppImage artifacts
 - [ ] Native Wayland support without XWayland
 - [ ] Flathub publication and aarch64 packaging artifacts
