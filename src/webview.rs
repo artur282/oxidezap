@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{anyhow, Context, Result};
-use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
+use anyhow::{Context, Result, anyhow};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
 use gtk::prelude::*;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -24,14 +24,14 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{ConnectionExt as _, CreateWindowAux, WindowClass};
 
 use crate::app::downloads::{
-    discard_empty_reservation, sanitize_filename, DownloadLayout, DOWNLOAD_PROGRESS_INTERVAL,
+    DOWNLOAD_PROGRESS_INTERVAL, DownloadLayout, discard_empty_reservation, sanitize_filename,
 };
 use crate::links::{self, LinkAction};
 use crate::paths::Paths;
 use crate::settings::performance::PerformanceCadence;
 use crate::settings::storage::{self, StorageOperation};
 use crate::settings::{
-    validate_custom_css, AppearanceSettings, ProxyMode, ProxySettings, WritingSettings,
+    AppearanceSettings, ProxyMode, ProxySettings, WritingSettings, validate_custom_css,
 };
 use crate::unread::parse_unread;
 use crate::x11::{Geometry, X11};

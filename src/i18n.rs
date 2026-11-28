@@ -2053,7 +2053,9 @@ fn spanish_translation(key: &str) -> Option<&'static str> {
             Some("Caché borrada ({freed} liberados). Se conservó la sesión de WhatsApp.")
         }
         "Calls need WebRTC and SharedArrayBuffer support in WebKitGTK. This system build does not expose them." => {
-            Some("Las llamadas necesitan soporte WebRTC y SharedArrayBuffer en WebKitGTK. Esta compilación del sistema no los expone.")
+            Some(
+                "Las llamadas necesitan soporte WebRTC y SharedArrayBuffer en WebKitGTK. Esta compilación del sistema no los expone.",
+            )
         }
         "Calls unavailable" => Some("Llamadas no disponibles"),
         "Cancel" => Some("Cancelar"),
