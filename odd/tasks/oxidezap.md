@@ -31,6 +31,8 @@ S10. **Quality**: unit tests for settings serialization, unread parsing, shortcu
 
 S11. **Packaging**: `install.sh` installs the binary to `~/.local/bin`, the `.desktop` entry, the icon, and the `whatsapp://` handler. A GitHub Actions workflow builds release artifacts and runs tests. README documents requirements, build, install, usage, limitations, and the unofficial status.
 
+S13. **Window-manager close**: a close request aimed at the WhatsApp Web overlay (for example Alt+F4 while the web content has focus) must follow the same path as the native titlebar close instead of destroying only the WebKit view. The WhatsApp session must survive the close, and the app must either hide to tray or quit according to the existing close-to-tray setting. User report (verbatim, 2026-11-27): "cuando apret alt f4 para salir se cierra la ventana de ws en lugar del programa y tengo que volver a iniciar sesion desde cero".
+
 ## Tasks
 
 - T1 Repository scaffolding, README, license, topics. Route: inline. Status: done.
@@ -43,6 +45,7 @@ S11. **Packaging**: `install.sh` installs the binary to `~/.local/bin`, the `.de
 - T8 Tests, smoke test, local verification, screenshots. Route: inline + delegated verifier if a high-risk item is named. Status: done.
 - T9 Clipboard file paste: file-URI interception, base64 chunk transport, WhatsApp attach-menu injection, 64 MB cap. Route: inline. Status: done.
 - T10 Clipboard image paste: GTK clipboard image extraction, PNG encoding, base64 transport, photo-input selection that excludes the sticker input. Route: inline. Status: done.
+- T11 Window-manager close: intercept the WebKit overlay's delete-event, report it to the app, and apply the titlebar close policy. Route: inline. Status: done. Evidence: `window_manager_close_request_is_reported_to_the_app` GREEN after a compile-fail RED; `cargo test` 428 passed; live X11 Alt+F4 checks below.
 
 ## Log
 
@@ -99,3 +102,9 @@ L12 (2026-11-06, user reports verbatim):
 > listo ya se envia bien
 
 Diagnosis: a screenshot lives in the GTK clipboard as `image/png` data, not as a `text/uri-list`, so the file-only paste handler returned false and WebKit's default paste did not attach it. Fix: after the file-URI path finds nothing, `try_paste_clipboard` reads `wait_for_image()`, encodes the pixbuf as PNG, chunks it with the existing base64 transport, and injects it as `screenshot.png` with type `image/png`. The first version selected any input whose `accept` mentioned image or video, which could pick WhatsApp's image-only sticker input; the sent message was a sticker. The helper now selects only the video-capable photos/videos input, and never the sticker input. Added a base64 chunk round-trip test. Verification: `cargo test` -> 37 passed, 0 failed; `cargo fmt --all -- --check` and `cargo clippy --all-targets -- -D warnings` clean; installed release; a screenshot pasted into the self chat previewed as a normal photo and arrived as `Foto`, not a sticker. The user confirmed: "listo ya se envia bien".
+
+L13 (2026-11-27, user report verbatim):
+
+> cuando apret alt f4 para salir se cierra la ventana de ws en lugar del programa y tengo que volver a iniciar sesion desde cero
+
+Diagnosis confirmed on a real X11 display: when the borderless WebKitGTK overlay owns focus, the window manager sends a close request to that GTK toplevel. GTK's default handler destroyed the window and its WebView without notifying the app, so only the WhatsApp Web view disappeared and the running view state went stale. Fix: `connect_delete_event` on the overlay reports `GtkEvent::CloseRequested` and consumes the event; each `WebEntry` carries a `closing` flag so deliberate `window.close()` calls (close, suspend, clear storage, replace, quit) still destroy the view. The app defers the request through `AccountWindow::close`, the same path as the native titlebar, because GTK events arrive while `AppModel` is already being updated and an immediate `model.update` panics. That path hides to tray or quits per `close_to_tray` and keeps the WebKit profile intact. Verification: `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` (428 passed, 0 failed) clean. Live checks on `DISPLAY=:0` with isolated XDG dirs: (1) default `close_to_tray=true`, Alt+F4 on the overlay hid both windows, kept the process alive, and `--show` restored the *same* WebKit XID `0x0520000c`, proving the view was not destroyed; (2) `close_to_tray=false`, Alt+F4 quit the process with no GTK destroy warnings; (3) `--quit` exited cleanly, proving the internal-close flag works. No panic in the final runs; the first live attempt exposed and fixed the reentrancy panic. README now documents Alt+F4 and the close-request event in the architecture section. Local build required a temporary extracted dev sysroot under `/tmp/opencode/oz-devsysroot` because the system has runtime WebKit/GTK/fontconfig but not their `-dev` packages; no repository file records that path.

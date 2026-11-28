@@ -2574,6 +2574,22 @@ impl AppModel {
             GtkEvent::WhatsAppUrl { account_id, url } => {
                 self.open_url_in_account(&account_id, &url, cx);
             }
+            GtkEvent::CloseRequested { account_id } => {
+                debug!(%account_id, "applying the close policy to a window-manager close request");
+                // Alt+F4 on the WebKit overlay must apply the same policy as
+                // the native titlebar close, not leave a dead view behind.
+                // Defer it: GTK events arrive while this model is already
+                // being updated, and updating it again panics.
+                let model = cx.entity().clone();
+                cx.defer(move |cx| {
+                    let handle = model.read(cx).account_windows.get(&account_id).copied();
+                    if let Some(handle) = handle {
+                        let _ = handle.update(cx, |view, window, view_cx| {
+                            view.close(window, view_cx);
+                        });
+                    }
+                });
+            }
             GtkEvent::Crashed { account_id } => {
                 warn!(account_id = %account_id, "the WebKit web process crashed");
                 self.errors

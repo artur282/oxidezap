@@ -140,6 +140,13 @@ pub enum GtkEvent {
     Crashed {
         account_id: String,
     },
+    /// The window manager asked the WebKit overlay to close, for example when
+    /// Alt+F4 is pressed while the web content has focus. The app applies the
+    /// same close policy as the native titlebar instead of letting GTK destroy
+    /// the WebView behind its back.
+    CloseRequested {
+        account_id: String,
+    },
     /// Any of the camera, microphone, or display capture states changed. A
     /// muted stream still counts as an active call or recording.
     CaptureState {
@@ -596,6 +603,9 @@ struct WebEntry {
     zoom: f64,
     transient_for: Option<u32>,
     last_geometry: Option<(i32, i32, u32, u32)>,
+    /// Set while the app is closing this view on purpose, so its own
+    /// `window.close()` is not mistaken for a window-manager close request.
+    closing: Rc<Cell<bool>>,
     /// Number of downloads that have started but not finished. Reloading the
     /// page while a download is streaming would cancel it, so the command
     /// handler refuses to do that.
@@ -612,6 +622,14 @@ impl WebEntry {
             self.window.hide();
         }
         self.last_geometry = None;
+    }
+
+    /// Closes the GTK window and lets its delete-event handler destroy the
+    /// view. The flag distinguishes this deliberate close from a window
+    /// manager request, which must be reported to the app instead.
+    fn close(&self) {
+        self.closing.set(true);
+        self.window.close();
     }
 
     fn set_parent_xid(&mut self, xid: u32) {
@@ -676,6 +694,18 @@ fn suspend_refusal(downloads: u32, capture_active: bool) -> Option<SuspendRefusa
     }
 }
 
+/// The WebKit overlay is a separate GTK toplevel. When the window manager
+/// closes it directly, GTK would destroy the view without the app ever
+/// updating its state or saving the WhatsApp session. Report the request and
+/// stop GTK's default handler so the app can apply its close policy.
+fn report_window_close_request(account_id: &str, events: &Sender<GtkEvent>) -> glib::Propagation {
+    debug!(%account_id, "window manager close request on the WebKit overlay");
+    let _ = events.send(GtkEvent::CloseRequested {
+        account_id: account_id.to_string(),
+    });
+    glib::Propagation::Stop
+}
+
 fn handle_command(command: GtkCommand, state: &mut GtkState) {
     match command {
         GtkCommand::Create {
@@ -725,7 +755,7 @@ fn handle_command(command: GtkCommand, state: &mut GtkState) {
                         entry.set_parent_xid(parent_xid);
                     }
                     if let Some(previous) = state.entries.remove(&account_id) {
-                        previous.window.close();
+                        previous.close();
                     }
                     let xid = entry.xid;
                     state.entries.insert(account_id.clone(), entry);
@@ -966,7 +996,7 @@ fn handle_command(command: GtkCommand, state: &mut GtkState) {
                 if let Some(context) = entry.webview.context() {
                     context.clear_cache();
                 }
-                entry.window.close();
+                entry.close();
             }
             let events = state.events.clone();
             let worker_account = account_id.clone();
@@ -997,7 +1027,7 @@ fn handle_command(command: GtkCommand, state: &mut GtkState) {
         }
         GtkCommand::Close { account_id } => {
             if let Some(entry) = state.entries.remove(&account_id) {
-                entry.window.close();
+                entry.close();
             }
         }
         GtkCommand::Suspend { account_id } => {
@@ -1018,7 +1048,7 @@ fn handle_command(command: GtkCommand, state: &mut GtkState) {
                     // the memory. The WebsiteDataManager profile stays on disk
                     // and a later Create command reuses it.
                     if let Some(entry) = state.entries.remove(&account_id) {
-                        entry.window.close();
+                        entry.close();
                     }
                     info!(%account_id, "suspended the WebKit view");
                     let _ = state.events.send(GtkEvent::Suspended { account_id });
@@ -1044,7 +1074,7 @@ fn handle_command(command: GtkCommand, state: &mut GtkState) {
         }
         GtkCommand::Quit => {
             for (_, entry) in state.entries.drain() {
-                entry.window.close();
+                entry.close();
             }
             gtk::main_quit();
         }
@@ -1141,6 +1171,18 @@ fn create_entry(
         window.set_type_hint(gtk::gdk::WindowTypeHint::Utility);
     }
     window.set_default_size(800, 600);
+
+    let closing = Rc::new(Cell::new(false));
+    let close_events = events.clone();
+    let close_account = account_id.to_string();
+    let close_flag = closing.clone();
+    window.connect_delete_event(move |_, _| {
+        if close_flag.get() {
+            glib::Propagation::Proceed
+        } else {
+            report_window_close_request(&close_account, &close_events)
+        }
+    });
 
     let manager = webkit2gtk::WebsiteDataManager::builder()
         .base_data_directory(data_dir.to_string_lossy().as_ref())
@@ -1270,6 +1312,7 @@ fn create_entry(
         zoom,
         transient_for: None,
         last_geometry: None,
+        closing,
         downloads,
         media_enabled,
     })
@@ -3989,6 +4032,19 @@ fn mime_for_path(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_manager_close_request_is_reported_to_the_app() {
+        let (tx, rx) = unbounded::<GtkEvent>();
+        let propagation = report_window_close_request("account-1", &tx);
+        assert_eq!(propagation, glib::Propagation::Stop);
+        match rx.try_recv() {
+            Ok(GtkEvent::CloseRequested { account_id }) => {
+                assert_eq!(account_id, "account-1");
+            }
+            other => panic!("expected a close request, got {other:?}"),
+        }
+    }
 
     #[test]
     fn reduced_motion_stylesheet_only_collapses_animation_and_transitions() {

@@ -265,6 +265,7 @@ chmod +x oxidezap-v0.1.0-x86_64.AppImage
 | Configure a proxy | Settings -> Network |
 | Test proxy connectivity | Settings -> Network -> **Test connection** |
 | Preview, copy, or save diagnostics | Settings -> About -> Diagnostics |
+| Close an account window | Alt+F4 or the titlebar close button: hides to tray when **Close to tray** is on, otherwise quits |
 | Quit | Tray -> **Quit**, or `oxidezap --quit` |
 | Open an account | `oxidezap --account <id\|name>` |
 | Open a chat | `oxidezap --chat <phone\|chat-id>` |
@@ -568,7 +569,7 @@ GPUI window (taskbar entry)
 - **Accounts are isolated** with separate `WebKitWebsiteDataManager` data and cache directories.
 - On a Wayland session the application runs through **XWayland**, because embedding a foreign GTK surface into a Wayland client is not portable. Native Wayland support is on the roadmap.
 
-The two threads communicate over channels. The GPUI side sends commands such as create, show, hide, suspend, load, zoom, reload, and quit; the WebKit side reports ready state, load state, titles (from which unread counts are derived), notifications, downloads, media capture state, external links, and crashes. Media actions reuse this loop: the injected menu sends a validated `begin`/`chunk`/`end` sequence, the GTK thread writes the bytes through the download layout, and the path appears in the Download Center. When the media menu is disabled, its message handler stays registered but the injected script stops opening the menu.
+The two threads communicate over channels. The GPUI side sends commands such as create, show, hide, suspend, load, zoom, reload, and quit; the WebKit side reports ready state, load state, titles (from which unread counts are derived), notifications, downloads, media capture state, external links, close requests from the window manager, and crashes. Media actions reuse this loop: the injected menu sends a validated `begin`/`chunk`/`end` sequence, the GTK thread writes the bytes through the download layout, and the path appears in the Download Center. When the media menu is disabled, its message handler stays registered but the injected script stops opening the menu.
 
 Storage cleanup uses the same channel protocol. The GPUI side asks the GTK thread to close the account webview; the GTK thread then deletes the profile on a worker and reports the freed bytes back as an event. WebKitGTK 2.0.2 does not expose `WebsiteDataManager::clear`, so a coordinated in-place wipe is not available and the close/recreate cycle is the supported path. The short delay before deletion lets the web process release its SQLite and cache handles.
 

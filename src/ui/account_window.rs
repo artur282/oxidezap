@@ -73,7 +73,7 @@ impl AccountWindow {
         Some(xid)
     }
 
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let account_id = self.account_id.clone();
         self.model.update(cx, |model, cx| {
             model.close_account_window(&account_id, window, cx);
