@@ -30,6 +30,12 @@
     <binary>oxidezap</binary>
   </provides>
   <releases>
+    <release version="0.1.4" date="2026-11-28">
+      <description>
+        <p>Sound stickers: create and send stickers with audio from WhatsApp Web,
+        including a direct mode for pre-converted WebP and Ogg media.</p>
+      </description>
+    </release>
     <release version="0.1.3" date="2026-11-28">
       <description>
         <p>Fixed the release workflow so Flatpak AppStream metadata composes and all three artifacts publish.</p>
