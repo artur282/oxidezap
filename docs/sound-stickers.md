@@ -1,9 +1,9 @@
 # Sound stickers
 
 OxideZap can create WhatsApp sound stickers directly from the open WhatsApp Web
-page. A small speaker button appears at the bottom right of the page; clicking
-it opens a panel where you pick a video, GIF or image, optionally an audio file,
-and press "Create and send".
+page. A speaker button next to the green settings icon opens a panel where you
+pick a video, GIF or image, optionally an audio file, and press
+"Create and send".
 
 ## How it works
 
@@ -15,41 +15,51 @@ connection and media scripts. It:
    (sound_stickers_consumption_enabled, sound_stickers_creation_enabled,
    sound_stickers_audio_playing_enabled) so the client does not drop the
    audio track;
-2. captures frames with a canvas and encodes them as an animated WebP, with a
-   TIFF/EXIF tag 0x5741 containing sticker-pack-id, emojis and sound-sha256;
-3. decodes the audio with WebAudio, resamples it to 48 kHz mono, encodes Opus
-   with WebCodecs AudioEncoder and muxes it into Ogg/Opus;
-4. uploads the audio through WhatsApp's own encrypted media upload and sends
-   the WebP with stickerAudio attached.
+2. sends the selected visual and audio files to the Rust side in base64 chunks
+   through the oxidezapSoundSticker WebKit message handler;
+3. Rust runs ffmpeg to produce an animated WebP (512 px, 12 fps) and an M4A/AAC
+   audio file, then injects both back into the page;
+4. the page rewrites the WebP EXIF TIFF tag 0x5741 with sticker-pack-id, emojis
+   and sound-sha256, uploads the audio through WhatsApp's encrypted media
+   upload and sends the WebP with stickerAudio attached.
 
 The sticker and its audio are two separate encrypted files linked by the
 audioStickerMessage (field 134) inside the WhatsApp message. Nothing is sent
 to any server other than WhatsApp.
 
+WebCodecs/WebAudio conversion is kept only as a fallback for builds where the
+native message handler is unavailable. WebKitGTK builds in this environment
+report canvas WebP and VP8 VideoEncoder support but fail at encode time, which
+is why ffmpeg is the default path.
+
+## Accepted inputs
+
+- Visual: MP4, WebM, MOV, M4V, AVI, MKV, GIF, PNG, JPG, JPEG, WebP, BMP.
+- Audio: OGG/Opus, Opus, MP3, M4A, AAC, WAV, FLAC, MP4.
+- With no audio file, the creator uses the visual's own audio for videos and
+  generates silence for still images.
+- Duration: 0.3 to 60 seconds.
+
 ## Direct mode (pre-converted media)
 
-Some WebKitGTK builds cannot encode WebP from a canvas and cannot encode VP8
-with VideoEncoder, even though both APIs are exposed. When that happens,
-convert the media with ffmpeg and select the two generated files in the panel:
+Selecting an already converted `.webp` visual with an `.ogg` or `.m4a`
+audio file skips ffmpeg. Use this when ffmpeg is not installed:
 
     ffmpeg -i input.mp4 -vf 'fps=12,scale=512:512' -c:v libwebp_anim -quality 62 -loop 0 sticker.webp
-    ffmpeg -i input.mp4 -vn -ac 1 -ar 48000 -c:a libopus -b:a 32k sticker.ogg
+    ffmpeg -i input.mp4 -vn -ac 1 -ar 48000 -c:a aac -b:a 48k sticker.m4a
 
-Pick sticker.webp as the visual file and sticker.ogg as the audio file. The
-creator detects the extensions, rewrites the WebP EXIF with the correct
-sound-sha256, and sends the sticker without trying to convert anything.
+## Why M4A/AAC
+
+WhatsApp accepts Ogg/Opus, but some WebKitGTK/GStreamer builds report
+`canPlayType('audio/ogg; codecs=opus')` as supported and still fail to decode
+it, showing "No se pudo reproducir el sonido del sticker". AAC in M4A plays
+correctly on those builds and is accepted by the sound-sticker protocol.
 
 ## Requirements and limits
 
-- WebKitGTK with WebCodecs (AudioEncoder), WebAudio, OffscreenCanvas and WebP
-  canvas encoding. The script feature-detects them and reports a clear error
-  when unavailable.
-- Sticker: at most 1 MB (WhatsApp rejects larger uploads with HTTP 413). The
-  creator retries at 512, 384 and 256 px with decreasing frame rates.
+- ffmpeg and ffprobe must be on PATH for the conversion path.
+- Sticker: at most 1 MB (WhatsApp rejects larger uploads with HTTP 413).
 - Audio: at most 1 MB (roughly 10 minutes at 32 kbps).
-- Duration: 0.3 to 60 seconds. If no audio file is selected, the creator
-  decodes the sound of the chosen video; for silent or unsupported containers,
-  pick a separate audio file.
 - The recipient needs a WhatsApp version that plays sound stickers; older
   clients show an "unsupported message" notice.
 - This uses undocumented internals of WhatsApp Web and can break when
@@ -61,10 +71,10 @@ The code was written from the wire-format description of sound stickers, not
 copied from third-party extensions: OxideZap is MIT-licensed, while the public
 Chrome extension that inspired the protocol notes is PolyForm Noncommercial.
 
-Rust owns the script registration and parses progress/error reports sent by
-the page through the oxidezapSoundSticker WebKit message handler. The page
-itself owns file selection, conversion and sending, so no file bytes ever
-travel through the GTK/GPUI layers.
+Rust owns script registration, the conversion jobs and the progress/error
+reports. The page owns file selection, EXIF rewriting and sending. File bytes
+travel from the page to Rust in 64 KB base64 chunks; the converted media is
+injected back as a single base64 payload.
 
 Run the format-level checks of the injected script with:
 
