@@ -2891,11 +2891,25 @@ fn connect_webview_signals(
                     request.deny();
                     return true;
                 };
+                let devices = MediaPermissionState::devices(media);
+                let origin_key = host.clone().unwrap_or_else(|| "WhatsApp Web".to_string());
+                let mut state = media_permissions.borrow_mut();
+                if state.is_granted(&origin_key, devices) {
+                    drop(state);
+                    request.allow();
+                    return true;
+                }
+                state.pending.push(request.clone());
+                state.pending_devices |= devices;
+                if state.dialog_open {
+                    return true;
+                }
+                state.dialog_open = true;
+                drop(state);
                 prompt_user_media_permission(
                     &permission_window,
-                    request,
-                    media,
-                    host.as_deref().unwrap_or("WhatsApp Web"),
+                    media_permissions.clone(),
+                    &origin_key,
                 );
                 true
             }
@@ -2921,6 +2935,41 @@ enum PermissionKind {
     UserMedia,
     Notifications,
     Other,
+}
+
+const MEDIA_PERMISSION_AUDIO: u8 = 1;
+const MEDIA_PERMISSION_VIDEO: u8 = 2;
+
+/// One call can produce separate camera and microphone requests. Coalescing
+/// them into one dialog and remembering the answer keeps both from being
+/// decided independently, which previously left a call half-denied.
+#[derive(Default)]
+struct MediaPermissionState {
+    granted: HashMap<String, u8>,
+    pending: Vec<PermissionRequest>,
+    pending_devices: u8,
+    dialog_open: bool,
+}
+
+impl MediaPermissionState {
+    fn devices(media: &UserMediaPermissionRequest) -> u8 {
+        let mut devices = 0;
+        if media.is_for_audio_device() {
+            devices |= MEDIA_PERMISSION_AUDIO;
+        }
+        if media.is_for_video_device() {
+            devices |= MEDIA_PERMISSION_VIDEO;
+        }
+        devices
+    }
+
+    fn is_granted(&self, origin: &str, devices: u8) -> bool {
+        devices != 0
+            && self
+                .granted
+                .get(origin)
+                .is_some_and(|&granted| granted & devices == devices)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2966,20 +3015,21 @@ fn origin_host(uri: &str) -> Option<String> {
     url.host_str().map(|host| host.to_string())
 }
 
-/// Ask the user before granting camera or microphone access to WhatsApp. The
-/// request stays pending until the user answers; denying it is the default.
+/// Ask once for every camera and microphone request of a call. The answer also
+/// applies to later requests for the same devices from the same origin during
+/// this session, so a call that asks for audio and video separately is not
+/// left half-denied by a second dialog.
 fn prompt_user_media_permission(
     parent: &gtk::Window,
-    request: &PermissionRequest,
-    media: &UserMediaPermissionRequest,
+    permissions: Rc<RefCell<MediaPermissionState>>,
     origin: &str,
 ) {
-    let (camera, microphone) = (media.is_for_video_device(), media.is_for_audio_device());
-    let device = match (camera, microphone) {
-        (true, true) => "camera and microphone",
-        (true, false) => "camera",
-        (false, true) => "microphone",
-        (false, false) => "media devices",
+    let devices = permissions.borrow().pending_devices;
+    let device = match devices {
+        bits if bits == MEDIA_PERMISSION_AUDIO | MEDIA_PERMISSION_VIDEO => "camera and microphone",
+        MEDIA_PERMISSION_AUDIO => "microphone",
+        MEDIA_PERMISSION_VIDEO => "camera",
+        _ => "media devices",
     };
 
     let dialog = gtk::MessageDialog::builder()
@@ -2997,14 +3047,34 @@ fn prompt_user_media_permission(
     dialog.add_button("Allow", gtk::ResponseType::Yes);
     dialog.set_default_response(gtk::ResponseType::No);
 
-    let pending = request.clone();
+    let origin_key = origin.to_string();
+    let answered = Rc::new(Cell::new(false));
     dialog.connect_response(move |dialog, response| {
-        if response == gtk::ResponseType::Yes {
-            info!("user allowed a WhatsApp media permission request");
-            pending.allow();
+        if answered.replace(true) {
+            return;
+        }
+        let allowed = response == gtk::ResponseType::Yes;
+        let mut state = permissions.borrow_mut();
+        let requests = std::mem::take(&mut state.pending);
+        let granted_devices = state.pending_devices;
+        state.pending_devices = 0;
+        state.dialog_open = false;
+        if allowed && granted_devices != 0 {
+            *state.granted.entry(origin_key.clone()).or_default() |= granted_devices;
+        }
+        drop(state);
+
+        for request in requests {
+            if allowed {
+                request.allow();
+            } else {
+                request.deny();
+            }
+        }
+        if allowed {
+            info!("user allowed WhatsApp media permission requests");
         } else {
-            info!("user denied a WhatsApp media permission request");
-            pending.deny();
+            info!("user denied WhatsApp media permission requests");
         }
         dialog.close();
     });
@@ -4667,6 +4737,22 @@ mod tests {
             ),
             PermissionAction::Deny
         );
+    }
+
+    #[test]
+    fn granted_media_devices_are_scoped_per_origin() {
+        let mut state = MediaPermissionState::default();
+        state
+            .granted
+            .insert("web.whatsapp.com".to_string(), MEDIA_PERMISSION_AUDIO);
+        assert!(state.is_granted("web.whatsapp.com", MEDIA_PERMISSION_AUDIO));
+        assert!(!state.is_granted("web.whatsapp.com", MEDIA_PERMISSION_VIDEO));
+        assert!(!state.is_granted(
+            "web.whatsapp.com",
+            MEDIA_PERMISSION_AUDIO | MEDIA_PERMISSION_VIDEO
+        ));
+        assert!(!state.is_granted("other.example", MEDIA_PERMISSION_AUDIO));
+        assert!(!state.is_granted("web.whatsapp.com", 0));
     }
 
     fn normal_image_request() -> MediaRequest {
