@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result, anyhow};
-use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
+use anyhow::{anyhow, Context, Result};
+use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
 use gtk::prelude::*;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -24,14 +24,14 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{ConnectionExt as _, CreateWindowAux, WindowClass};
 
 use crate::app::downloads::{
-    DOWNLOAD_PROGRESS_INTERVAL, DownloadLayout, discard_empty_reservation, sanitize_filename,
+    discard_empty_reservation, sanitize_filename, DownloadLayout, DOWNLOAD_PROGRESS_INTERVAL,
 };
 use crate::links::{self, LinkAction};
 use crate::paths::Paths;
 use crate::settings::performance::PerformanceCadence;
 use crate::settings::storage::{self, StorageOperation};
 use crate::settings::{
-    AppearanceSettings, ProxyMode, ProxySettings, WritingSettings, validate_custom_css,
+    validate_custom_css, AppearanceSettings, ProxyMode, ProxySettings, WritingSettings,
 };
 use crate::unread::parse_unread;
 use crate::x11::{Geometry, X11};
@@ -3800,8 +3800,97 @@ const PASTE_HELPER: &str = r#"
     }
   }
 
+  function waModule(name) {
+    try {
+      return typeof window.require === "function" ? window.require(name) : null;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function isGif(file) {
+    var type = (file.type || "").split(";")[0].toLowerCase();
+    return type === "image/gif" || /\.gif$/i.test(file.name || "");
+  }
+
+  function bytesOf(file) {
+    if (typeof file.arrayBuffer === "function") return file.arrayBuffer();
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () { resolve(reader.result); };
+      reader.onerror = function () { reject(reader.error); };
+      reader.readAsArrayBuffer(file);
+    });
+  }
+
+  function gifFlow() {
+    return {
+      addAnnotations: function () {},
+      addPoint: function () {},
+      flowDetails: {}
+    };
+  }
+
+  function attachGif(file) {
+    var worker = waModule("WAWebMediaWorkerProxy");
+    var compose = waModule("WAWebComposeBoxUtils");
+    var chats = waModule("WAWebChatCollection");
+    var cmd = waModule("WAWebCmd");
+    var origins = waModule("WAWebWamEnumMediaPickerOriginType");
+    if (!worker || !compose || !chats || !cmd || !origins) return Promise.resolve(false);
+    var chat = chats.ChatCollection && chats.ChatCollection.getActive && chats.ChatCollection.getActive();
+    if (!chat) return Promise.resolve(false);
+    var name = file.name || "animation.gif";
+    return bytesOf(file)
+      .then(function (buffer) {
+        return worker.transcodeToMp4InWorker({
+          input: new Uint8Array(buffer),
+          mimeType: "image/gif",
+          supportsHevc: false,
+          eventFlow: gifFlow()
+        });
+      })
+      .then(function (result) {
+        if (!result || !result.success || !result.value) throw new Error("gif transcode failed");
+        var mp4 = new File(
+          [new Uint8Array(result.value)],
+          name.replace(/\.gif$/i, ".mp4"),
+          { type: "video/mp4" }
+        );
+        var url = URL.createObjectURL(mp4);
+        return compose
+          .fetchGif({ gifUrl: url, filename: name, attribution: 0, accessibilityLabel: name })
+          .then(function (attachment) {
+            cmd.Cmd.attachMediaDrawer({
+              chat: chat,
+              attachments: [attachment],
+              bot3pMediaInputAuthorized: true,
+              fileOrigin: origins.MEDIA_PICKER_ORIGIN_TYPE.CHAT_GIF_INAPP,
+              onComplete: function () {}
+            });
+            return true;
+          })
+          .finally(function () { URL.revokeObjectURL(url); });
+      })
+      .catch(function (error) {
+        console.warn("OxideZap paste: could not send GIF as GIF", error);
+        return false;
+      });
+  }
+
+  function attachGifs(files) {
+    Promise.all(files.map(function (file) { return attachGif(file); })).then(function (results) {
+      var pending = files.filter(function (file, index) { return results[index] !== true; });
+      if (pending.length) attach(pending);
+    });
+  }
+
   function attach(files) {
     if (!files.length) return;
+    if (files.every(isGif)) {
+      attachGifs(files);
+      return;
+    }
     var media = files.every(function (file) {
       return /^image\//.test(file.type || "") ||
         file.type === "video/mp4" || file.type === "video/3gpp" || file.type === "video/quicktime";
@@ -4266,6 +4355,20 @@ mod tests {
 
         assert!(script.contains("bad\\\"name"), "{script}");
         assert!(!script.contains("\"bad\"name"), "{script}");
+    }
+
+    #[test]
+    fn gif_attachments_use_whatsapp_gif_flow_with_a_plain_input_fallback() {
+        assert!(PASTE_HELPER.contains("worker.transcodeToMp4InWorker"));
+        assert!(PASTE_HELPER.contains("mimeType: \"image/gif\""));
+        assert!(PASTE_HELPER.contains(".fetchGif({ gifUrl: url"));
+        assert!(PASTE_HELPER.contains("origins.MEDIA_PICKER_ORIGIN_TYPE.CHAT_GIF_INAPP"));
+        assert!(PASTE_HELPER.contains("if (pending.length) attach(pending)"));
+    }
+
+    #[test]
+    fn gif_files_keep_their_mime_type() {
+        assert_eq!(mime_for_path(Path::new("animation.GIF")), "image/gif");
     }
 
     #[test]
