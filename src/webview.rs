@@ -33,6 +33,7 @@ use crate::settings::storage::{self, StorageOperation};
 use crate::settings::{
     AppearanceSettings, ProxyMode, ProxySettings, WritingSettings, validate_custom_css,
 };
+use crate::sound_stickers::{self, MESSAGE_HANDLER};
 use crate::unread::parse_unread;
 use crate::x11::{Geometry, X11};
 
@@ -1204,6 +1205,7 @@ fn create_entry(
         events.clone(),
         connection_poll.get(),
     );
+    connect_sound_sticker_script(&user_content, account_id);
     apply_user_stylesheets(
         &user_content,
         appearance,
@@ -1496,6 +1498,52 @@ fn connect_connection_script(
             });
         },
     );
+}
+
+fn connect_sound_sticker_script(manager: &UserContentManager, account_id: &str) {
+    if !manager.register_script_message_handler(MESSAGE_HANDLER) {
+        warn!(account_id = %account_id, "could not register the sound sticker message handler");
+        return;
+    }
+    manager.add_script(&UserScript::new(
+        sound_stickers::INJECTED_SCRIPT,
+        UserContentInjectedFrames::TopFrame,
+        UserScriptInjectionTime::Start,
+        CUSTOM_CSS_ALLOW_PATTERNS,
+        &[],
+    ));
+
+    let script_account = account_id.to_string();
+    manager.connect_script_message_received(Some(MESSAGE_HANDLER), move |_manager, result| {
+        let Some(value) = result.js_value() else {
+            return;
+        };
+        let message = value.to_string();
+        let Some(report) = sound_stickers::parse_report(&message) else {
+            return;
+        };
+        match report.level.as_str() {
+            "error" => warn!(
+                account_id = %script_account,
+                event = %report.event,
+                message = ?report.message,
+                detail = %message,
+                "sound sticker operation failed"
+            ),
+            "warn" => warn!(
+                account_id = %script_account,
+                event = %report.event,
+                detail = %message,
+                "sound sticker warning"
+            ),
+            _ => info!(
+                account_id = %script_account,
+                event = %report.event,
+                detail = %message,
+                "sound sticker progress"
+            ),
+        }
+    });
 }
 
 fn parse_connection_report(message: &str) -> Option<ConnectionReport> {

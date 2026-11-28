@@ -13,6 +13,7 @@ mod paths;
 mod settings;
 mod shortcut;
 mod single_instance;
+mod sound_stickers;
 mod theme;
 mod tray;
 mod ui;
