@@ -254,6 +254,13 @@ impl X11 {
         })
     }
 
+    /// The X11 parent that interprets this window's configure coordinates.
+    /// A WM may reparent a managed toplevel into its own frame, so root
+    /// coordinates cannot be sent to `configure_window` unconditionally.
+    pub fn parent_of(&self, window: Window) -> Result<Window> {
+        Ok(self.conn.query_tree(window)?.reply()?.parent)
+    }
+
     pub fn is_viewable(&self, window: Window) -> Result<bool> {
         let reply = self.conn.get_window_attributes(window)?.reply()?;
         Ok(reply.map_state == MapState::VIEWABLE)

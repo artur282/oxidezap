@@ -3140,6 +3140,26 @@ fn connect_downloads(
     });
 }
 
+/// `configure_window` interprets x/y relative to the window's X11 parent, while
+/// `overlay_target` produces root coordinates. Convert before configuring: a
+/// WM that reparents a toplevel into a frame otherwise shifts the overlay by
+/// the frame origin every time it is positioned.
+fn configure_origin(target_x: i32, target_y: i32, parent_x: i32, parent_y: i32) -> (i32, i32) {
+    (target_x - parent_x, target_y - parent_y)
+}
+
+/// A `ConfigureRequest` only expresses intent. The WM can defer or override it,
+/// especially while it owns a pointer grab for an interactive window move.
+/// Marking the target as applied without reading the window back leaves a
+/// request lost during a drag permanently uncorrected, because the target
+/// stops changing once the drag ends.
+fn overlay_reached_target(
+    observed: Option<(i32, i32, u32, u32)>,
+    target: (i32, i32, u32, u32),
+) -> bool {
+    observed == Some(target)
+}
+
 /// Positions every visible overlay over its cached GPUI parent window.
 ///
 /// The parent XID is remembered on the entry when the overlay is created, so
@@ -3185,11 +3205,34 @@ fn sync_overlays(state: &mut GtkState) {
             entry.last_geometry = None;
         }
 
-        if entry.last_geometry != Some(target) {
-            if let Err(error) = x11.configure(entry.xid, target.0, target.1, target.2, target.3) {
-                debug!(%error, "could not position the WebKit overlay");
-            }
+        let observed = x11
+            .root_position(entry.xid)
+            .ok()
+            .zip(x11.geometry(entry.xid).ok())
+            .map(|((x, y), geometry)| {
+                (x, y, u32::from(geometry.width), u32::from(geometry.height))
+            });
+
+        if overlay_reached_target(observed, target) {
             entry.last_geometry = Some(target);
+        } else {
+            let origin = x11
+                .parent_of(entry.xid)
+                .and_then(|parent| x11.root_position(parent));
+            match origin {
+                Ok((parent_x, parent_y)) => {
+                    let (x, y) = configure_origin(target.0, target.1, parent_x, parent_y);
+                    if let Err(error) = x11.configure(entry.xid, x, y, target.2, target.3) {
+                        debug!(%error, "could not position the WebKit overlay");
+                    }
+                }
+                Err(error) => {
+                    debug!(%error, "could not read the overlay parent origin");
+                }
+            }
+            // Keep the cache empty until the window is observed at the target.
+            // A request dropped during a drag is then retried on the next tick.
+            entry.last_geometry = None;
         }
 
         if !entry.window.is_visible() {
@@ -4358,6 +4401,26 @@ mod tests {
         };
 
         assert_eq!(overlay_target(&geometry, 0, 0, 1.0), None);
+    }
+
+    #[test]
+    fn configure_origin_converts_a_root_target_into_parent_coordinates() {
+        assert_eq!(configure_origin(604, 342, 600, 300), (4, 42));
+    }
+
+    #[test]
+    fn configure_origin_is_identity_when_the_parent_is_root() {
+        assert_eq!(configure_origin(204, 192, 0, 0), (204, 192));
+    }
+
+    #[test]
+    fn overlay_reached_target_needs_the_observed_position_and_size() {
+        let target = (204, 192, 792, 554);
+
+        assert!(!overlay_reached_target(None, target));
+        assert!(!overlay_reached_target(Some((200, 150, 792, 554)), target));
+        assert!(!overlay_reached_target(Some((204, 192, 800, 600)), target));
+        assert!(overlay_reached_target(Some(target), target));
     }
 
     #[test]
