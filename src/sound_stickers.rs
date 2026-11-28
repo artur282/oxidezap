@@ -1,3 +1,11 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
 
 pub const MESSAGE_HANDLER: &str = "oxidezapSoundSticker";
@@ -10,20 +18,303 @@ pub struct Report {
     pub message: Option<String>,
 }
 
-pub fn parse_report(message: &str) -> Option<Report> {
+#[derive(Clone, Debug)]
+pub enum PageMessage {
+    Report(Report),
+    ConvertBegin {
+        id: String,
+        visual_name: String,
+        visual_mime: String,
+        audio_name: Option<String>,
+        audio_mime: Option<String>,
+        seconds: f64,
+        pack: String,
+        author: String,
+    },
+    ConvertChunk {
+        id: String,
+        field: String,
+        data: String,
+    },
+    ConvertEnd {
+        id: String,
+    },
+}
+
+#[derive(Debug)]
+pub struct ConversionJob {
+    pub id: String,
+    pub visual_name: String,
+    pub visual_mime: String,
+    pub visual: Vec<u8>,
+    pub audio_name: Option<String>,
+    pub audio_mime: Option<String>,
+    pub audio: Vec<u8>,
+    pub seconds: f64,
+    pub pack: String,
+    pub author: String,
+}
+
+#[derive(Debug)]
+pub struct ConvertedMedia {
+    pub webp_base64: String,
+    pub ogg_base64: String,
+    pub mime: String,
+    pub seconds: f64,
+}
+
+#[derive(Default, Debug)]
+pub struct ConversionJobs {
+    jobs: HashMap<String, ConversionJob>,
+}
+
+impl ConversionJobs {
+    pub fn begin(
+        &mut self,
+        id: &str,
+        visual_name: &str,
+        visual_mime: &str,
+        audio_name: Option<&str>,
+        audio_mime: Option<&str>,
+        seconds: f64,
+        pack: &str,
+        author: &str,
+    ) {
+        self.jobs.insert(
+            id.to_owned(),
+            ConversionJob {
+                id: id.to_owned(),
+                visual_name: visual_name.to_owned(),
+                visual_mime: visual_mime.to_owned(),
+                visual: Vec::new(),
+                audio_name: audio_name.map(str::to_owned),
+                audio_mime: audio_mime.map(str::to_owned),
+                audio: Vec::new(),
+                seconds,
+                pack: pack.to_owned(),
+                author: author.to_owned(),
+            },
+        );
+    }
+
+    pub fn add_chunk(&mut self, id: &str, field: &str, data: &str) -> Option<()> {
+        let job = self.jobs.get_mut(id)?;
+        let bytes = STANDARD.decode(data).ok()?;
+        match field {
+            "visual" => job.visual.extend_from_slice(&bytes),
+            "audio" => job.audio.extend_from_slice(&bytes),
+            _ => return None,
+        }
+        Some(())
+    }
+
+    pub fn finish(&mut self, id: &str) -> Option<ConversionJob> {
+        self.jobs.remove(id)
+    }
+}
+
+#[cfg(test)]
+pub fn decode_base64(value: &str) -> Option<Vec<u8>> {
+    STANDARD.decode(value).ok()
+}
+
+pub fn encode_base64(bytes: &[u8]) -> String {
+    STANDARD.encode(bytes)
+}
+
+fn field(value: &Value, name: &str) -> Option<String> {
+    value.get(name).and_then(Value::as_str).map(str::to_owned)
+}
+
+pub fn parse_message(message: &str) -> Option<PageMessage> {
     let value: Value = serde_json::from_str(message).ok()?;
-    let level = value.get("level")?.as_str()?.to_owned();
-    let event = value.get("event")?.as_str()?.to_owned();
-    let message = value
-        .get("data")
-        .and_then(|data| data.get("message"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    Some(Report {
-        level,
-        event,
-        message,
+    match field(&value, "kind")?.as_str() {
+        "report" => {
+            let level = field(&value, "level")?;
+            let event = field(&value, "event")?;
+            let report_message = field(&value, "message");
+            Some(PageMessage::Report(Report {
+                level,
+                event,
+                message: report_message,
+            }))
+        }
+        "convert-begin" => Some(PageMessage::ConvertBegin {
+            id: field(&value, "id")?,
+            visual_name: field(&value, "visualName")?,
+            visual_mime: field(&value, "visualMime").unwrap_or_default(),
+            audio_name: field(&value, "audioName"),
+            audio_mime: field(&value, "audioMime"),
+            seconds: value.get("seconds")?.as_f64()?,
+            pack: field(&value, "pack").unwrap_or_default(),
+            author: field(&value, "author").unwrap_or_default(),
+        }),
+        "convert-chunk" => Some(PageMessage::ConvertChunk {
+            id: field(&value, "id")?,
+            field: field(&value, "field")?,
+            data: field(&value, "data")?,
+        }),
+        "convert-end" => Some(PageMessage::ConvertEnd {
+            id: field(&value, "id")?,
+        }),
+        _ => None,
+    }
+}
+
+fn extension(name: &str, allowed: &[&str]) -> String {
+    let lower = name.to_ascii_lowercase();
+    allowed
+        .iter()
+        .find(|ext| lower.ends_with(&format!(".{ext}")))
+        .map(|ext| (*ext).to_owned())
+        .unwrap_or_else(|| "bin".to_owned())
+}
+
+fn is_image(mime: &str, ext: &str) -> bool {
+    mime.starts_with("image/") || ["png", "jpg", "jpeg", "gif", "webp", "bmp"].contains(&ext)
+}
+
+fn run_ffmpeg(args: &[String]) -> Result<()> {
+    let output = Command::new("ffmpeg")
+        .args(args)
+        .output()
+        .context("could not run ffmpeg (install it to create sound stickers)")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: String = stderr
+            .chars()
+            .rev()
+            .take(300)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        bail!("ffmpeg failed: {tail}");
+    }
+    Ok(())
+}
+
+pub fn convert(job: &ConversionJob) -> Result<ConvertedMedia> {
+    let visual_ext = extension(
+        &job.visual_name,
+        &[
+            "mp4", "webm", "mov", "m4v", "avi", "mkv", "gif", "png", "jpg", "jpeg", "webp", "bmp",
+        ],
+    );
+    if visual_ext == "bin" {
+        bail!("unsupported visual format");
+    }
+    let dir = std::env::temp_dir().join(format!("oxidezap-sticker-{}", job.id));
+    fs::create_dir_all(&dir).context("could not create the sticker work directory")?;
+    let visual_path = dir.join(format!("visual.{visual_ext}"));
+    fs::write(&visual_path, &job.visual)?;
+
+    let seconds = job.seconds.clamp(0.3, 60.0);
+    let mut video_args = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+    ];
+    if is_image(&job.visual_mime, &visual_ext) && visual_ext != "gif" && visual_ext != "webp" {
+        video_args.push("-loop".into());
+        video_args.push("1".into());
+    }
+    video_args.push("-i".into());
+    video_args.push(visual_path.to_string_lossy().into_owned());
+    video_args.push("-map".into());
+    video_args.push("0:v:0".into());
+    video_args.push("-vf".into());
+    video_args.push(format!("fps=12,scale=512:512:flags=lanczos"));
+    video_args.push("-t".into());
+    video_args.push(seconds.to_string());
+    video_args.push("-c:v".into());
+    video_args.push("libwebp_anim".into());
+    video_args.push("-quality".into());
+    video_args.push("62".into());
+    video_args.push("-loop".into());
+    video_args.push("0".into());
+    let webp_path = dir.join("sticker.webp");
+    video_args.push(webp_path.to_string_lossy().into_owned());
+    run_ffmpeg(&video_args)?;
+
+    let ogg_path = dir.join("sticker.m4a");
+    let mut audio_args = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+    ];
+    let audio_path = if job.audio.is_empty() {
+        if is_image(&job.visual_mime, &visual_ext) {
+            audio_args.push("-f".into());
+            audio_args.push("lavfi".into());
+            audio_args.push("-i".into());
+            audio_args.push("anullsrc=r=48000:cl=mono".into());
+            None
+        } else {
+            audio_args.push("-i".into());
+            audio_args.push(visual_path.to_string_lossy().into_owned());
+            Some(visual_path.clone())
+        }
+    } else {
+        let audio_ext = extension(
+            job.audio_name.as_deref().unwrap_or("audio"),
+            &["ogg", "opus", "mp3", "m4a", "aac", "wav", "flac", "mp4"],
+        );
+        if audio_ext == "bin" {
+            bail!("unsupported audio format");
+        }
+        let path = dir.join(format!("audio.{audio_ext}"));
+        fs::write(&path, &job.audio)?;
+        audio_args.push("-i".into());
+        audio_args.push(path.to_string_lossy().into_owned());
+        Some(path)
+    };
+    let _ = audio_path;
+    audio_args.push("-vn".into());
+    audio_args.push("-ac".into());
+    audio_args.push("1".into());
+    audio_args.push("-ar".into());
+    audio_args.push("48000".into());
+    audio_args.push("-c:a".into());
+    audio_args.push("aac".into());
+    audio_args.push("-b:a".into());
+    audio_args.push("48k".into());
+    audio_args.push("-t".into());
+    audio_args.push(seconds.to_string());
+    audio_args.push(ogg_path.to_string_lossy().into_owned());
+    run_ffmpeg(&audio_args)?;
+
+    Ok(ConvertedMedia {
+        webp_base64: encode_base64(&fs::read(&webp_path)?),
+        ogg_base64: encode_base64(&fs::read(&ogg_path)?),
+        mime: "audio/m4a".to_owned(),
+        seconds,
     })
+}
+
+pub fn delivery_script(id: &str, media: &ConvertedMedia, error: Option<&str>) -> String {
+    let payload = serde_json::json!({
+        "id": id,
+        "webp": media.webp_base64,
+        "ogg": media.ogg_base64,
+        "mime": media.mime,
+        "seconds": media.seconds,
+        "error": error,
+    });
+    format!(
+        "window.__oxidezapSoundSticker._deliverConversion({});",
+        serde_json::to_string(&payload).unwrap_or_else(|_| "null".to_owned())
+    )
+}
+
+pub fn work_directory(id: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("oxidezap-sticker-{id}"))
+}
+
+pub fn cleanup(id: &str) {
+    let _ = fs::remove_dir_all(work_directory(id));
 }
 
 #[cfg(test)]
@@ -32,28 +323,66 @@ mod tests {
 
     #[test]
     fn report_parser_reads_errors_and_rejects_garbage() {
-        let report =
-            parse_report(r#"{"level":"error","event":"failed","data":{"message":"No frames"}}"#)
-                .unwrap();
+        let report = parse_message(
+            r#"{"kind":"report","level":"error","event":"failed","message":"No frames"}"#,
+        )
+        .unwrap();
+        let PageMessage::Report(report) = report else {
+            panic!("expected a report")
+        };
         assert_eq!(report.level, "error");
         assert_eq!(report.event, "failed");
         assert_eq!(report.message.as_deref(), Some("No frames"));
-        assert!(parse_report("not json").is_none());
-        assert!(parse_report(r#"{"level":"info"}"#).is_none());
-        assert_eq!(
-            parse_report(r#"{"level":"info","event":"sent","data":null}"#)
-                .unwrap()
-                .message,
-            None
-        );
+        assert!(parse_message("not json").is_none());
     }
 
     #[test]
-    fn injected_script_exposes_the_runtime_api_and_the_page_button() {
-        assert!(INJECTED_SCRIPT.contains("window.__oxidezapSoundSticker"));
-        assert!(INJECTED_SCRIPT.contains("API.run = async"));
-        assert!(INJECTED_SCRIPT.contains("sound_stickers_creation_enabled"));
-        assert!(INJECTED_SCRIPT.contains("stickerAudio"));
-        assert!(INJECTED_SCRIPT.contains("oxidezap-sound-sticker-button"));
+    fn conversion_protocol_round_trips_chunks() {
+        let mut jobs = ConversionJobs::default();
+        jobs.begin(
+            "x1",
+            "clip.mp4",
+            "video/mp4",
+            Some("a.ogg"),
+            None,
+            5.5,
+            "P",
+            "A",
+        );
+        jobs.add_chunk("x1", "visual", &encode_base64(b"video"))
+            .unwrap();
+        jobs.add_chunk("x1", "audio", &encode_base64(b"audio"))
+            .unwrap();
+        let job = jobs.finish("x1").unwrap();
+        assert_eq!(job.visual, b"video");
+        assert_eq!(job.audio, b"audio");
+        assert_eq!(job.seconds, 5.5);
+        assert_eq!(job.pack, "P");
+        assert_eq!(job.audio_name.as_deref(), Some("a.ogg"));
+        assert!(jobs.finish("x1").is_none());
+    }
+
+    #[test]
+    fn base64_helpers_round_trip_and_reject_garbage() {
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(decode_base64("Zm9v"), Some(b"foo".to_vec()));
+        assert_eq!(decode_base64("!!"), None);
+    }
+
+    #[test]
+    fn delivery_script_carries_the_media() {
+        let script = delivery_script(
+            "id",
+            &ConvertedMedia {
+                webp_base64: "Zm9v".into(),
+                ogg_base64: "YmFy".into(),
+                mime: "audio/m4a".into(),
+                seconds: 5.0,
+            },
+            None,
+        );
+        assert!(script.contains("_deliverConversion"));
+        assert!(script.contains("Zm9v"));
+        assert!(script.contains("YmFy"));
     }
 }

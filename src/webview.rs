@@ -1205,7 +1205,6 @@ fn create_entry(
         events.clone(),
         connection_poll.get(),
     );
-    connect_sound_sticker_script(&user_content, account_id);
     apply_user_stylesheets(
         &user_content,
         appearance,
@@ -1236,6 +1235,7 @@ fn create_entry(
         settings.set_enable_write_console_messages_to_stdout(cfg!(debug_assertions));
     }
     webview.set_zoom_level(zoom);
+    connect_sound_sticker_script(&user_content, account_id, webview.clone());
 
     connect_webview_signals(
         &webview,
@@ -1500,7 +1500,11 @@ fn connect_connection_script(
     );
 }
 
-fn connect_sound_sticker_script(manager: &UserContentManager, account_id: &str) {
+fn connect_sound_sticker_script(
+    manager: &UserContentManager,
+    account_id: &str,
+    webview: webkit2gtk::WebView,
+) {
     if !manager.register_script_message_handler(MESSAGE_HANDLER) {
         warn!(account_id = %account_id, "could not register the sound sticker message handler");
         return;
@@ -1514,38 +1518,86 @@ fn connect_sound_sticker_script(manager: &UserContentManager, account_id: &str) 
     ));
 
     let script_account = account_id.to_string();
+    let jobs = Rc::new(RefCell::new(sound_stickers::ConversionJobs::default()));
     manager.connect_script_message_received(Some(MESSAGE_HANDLER), move |_manager, result| {
         let Some(value) = result.js_value() else {
             return;
         };
         let message = value.to_string();
-        let Some(report) = sound_stickers::parse_report(&message) else {
+        let Some(event) = sound_stickers::parse_message(&message) else {
             return;
         };
-        match report.level.as_str() {
-            "error" => warn!(
-                account_id = %script_account,
-                event = %report.event,
-                message = ?report.message,
-                detail = %message,
-                "sound sticker operation failed"
-            ),
-            "warn" => warn!(
-                account_id = %script_account,
-                event = %report.event,
-                detail = %message,
-                "sound sticker warning"
-            ),
-            _ => info!(
-                account_id = %script_account,
-                event = %report.event,
-                detail = %message,
-                "sound sticker progress"
-            ),
+        match event {
+            sound_stickers::PageMessage::Report(report) => match report.level.as_str() {
+                "error" => warn!(
+                    account_id = %script_account,
+                    event = %report.event,
+                    message = ?report.message,
+                    detail = %message,
+                    "sound sticker operation failed"
+                ),
+                "warn" => warn!(
+                    account_id = %script_account,
+                    event = %report.event,
+                    detail = %message,
+                    "sound sticker warning"
+                ),
+                _ => info!(
+                    account_id = %script_account,
+                    event = %report.event,
+                    detail = %message,
+                    "sound sticker progress"
+                ),
+            },
+            sound_stickers::PageMessage::ConvertBegin {
+                id, visual_name, visual_mime, audio_name, audio_mime, seconds, pack, author,
+            } => {
+                jobs.borrow_mut().begin(
+                    &id, &visual_name, &visual_mime,
+                    audio_name.as_deref(), audio_mime.as_deref(),
+                    seconds, &pack, &author,
+                );
+                info!(account_id = %script_account, id = %id, "sound sticker conversion started");
+            }
+            sound_stickers::PageMessage::ConvertChunk { id, field, data } => {
+                if jobs.borrow_mut().add_chunk(&id, &field, &data).is_none() {
+                    warn!(account_id = %script_account, id = %id, field = %field,
+                        "invalid sound sticker conversion chunk");
+                }
+            }
+            sound_stickers::PageMessage::ConvertEnd { id } => {
+                let Some(job) = jobs.borrow_mut().finish(&id) else {
+                    return;
+                };
+                let empty = sound_stickers::ConvertedMedia {
+                    webp_base64: String::new(),
+                    ogg_base64: String::new(),
+                    mime: String::new(),
+                    seconds: 0.0,
+                };
+                let script = match sound_stickers::convert(&job) {
+                    Ok(media) => {
+                        info!(account_id = %script_account, id = %id, "sound sticker media converted");
+                        sound_stickers::delivery_script(&id, &media, None)
+                    }
+                    Err(error) => {
+                        warn!(account_id = %script_account, id = %id, %error,
+                            "sound sticker conversion failed");
+                        sound_stickers::delivery_script(&id, &empty, Some(&error.to_string()))
+                    }
+                };
+                sound_stickers::cleanup(&id);
+                webview.evaluate_javascript(
+                    &script,
+                    None,
+                    None,
+                    None::<&gtk::gio::Cancellable>,
+                    |_result| {},
+                );
+            }
         }
     });
 }
-
 fn parse_connection_report(message: &str) -> Option<ConnectionReport> {
     let mut state = None;
     let mut login_page = None;

@@ -21,7 +21,7 @@
   const report = (level, event, data) => {
     try {
       window.webkit.messageHandlers.oxidezapSoundSticker.postMessage(
-        JSON.stringify({ level, event, data: data || null })
+        JSON.stringify({ kind: 'report', level, event, data: data || null })
       );
     } catch (_error) {
       // No host handler during standalone tests.
@@ -525,13 +525,13 @@
     return enabled;
   };
 
-  const uploadAudio = async (ogg, seconds) => {
+  const uploadAudio = async (ogg, seconds, mime) => {
     const mediaTypes = waModule('WAWebMmsMediaTypes').MEDIA_TYPES;
     let origin = 1;
     try { origin = waDefault('WAWebMediaGetUploadOriginForChat')(waModule('WAWebChatCollection').ChatCollection.getActive()); }
     catch (_error) { /* default origin */ }
     const params = {
-      blob: new Blob([ogg], { type: 'audio/ogg; codecs=opus' }),
+      blob: new Blob([ogg], { type: mime }),
       type: mediaTypes.AUDIO,
       signal: new AbortController().signal,
       uploadQpl: new Proxy({}, { get: () => () => undefined }),
@@ -548,7 +548,7 @@
     } catch (_error) {
       result = await waDefault('WAWebUploadManager').encryptAndUpload(params);
     }
-    return {
+    const stickerAudio = {
       deprecatedMms3Url: result.url || undefined,
       directPath: result.directPath,
       mediaKey: bytesToBase64(result.mediaKey),
@@ -556,9 +556,24 @@
       filehash: await sha256Base64(ogg),
       encFilehash: bytesToBase64(result.encFilehash),
       size: ogg.length,
-      mimetype: 'audio/ogg; codecs=opus',
+      mimetype: mime,
       duration: seconds,
     };
+    const probe = document.createElement('audio');
+    report('info', 'audio-support', {
+      ogg: probe.canPlayType('audio/ogg; codecs=opus'),
+      m4a: probe.canPlayType('audio/mp4; codecs=mp4a.40.2'),
+    });
+    let complete = 'unavailable';
+    try {
+      complete = waModule('WAWebSoundStickerUtils').isCompleteStickerAudio(stickerAudio);
+      report('info', 'audio-valid', { complete });
+      if (complete !== true) throw new Error('WhatsApp rejected the audio attachment');
+    } catch (error) {
+      if (error.message === 'WhatsApp rejected the audio attachment') throw error;
+      report('warn', 'audio-valid', { message: String(error) });
+    }
+    return stickerAudio;
   };
 
   const sendSticker = async (webp, stickerAudio, metadata) => {
@@ -575,6 +590,10 @@
     const result = await prep.sendToChat({ chat, options: { stickerAudio } });
     const ok = waModule('WAWebSendMsgResultAction').SendMsgResult.OK;
     if (result && result.messageSendResult !== ok) throw new Error('WhatsApp rejected the sticker');
+    const msg = result && result.msg;
+    report('info', 'message-audio', {
+      hasStickerAudio: !!(msg && (msg.stickerAudio || (msg.attributes && msg.attributes.stickerAudio))),
+    });
     return result;
   };
 
@@ -604,6 +623,85 @@
     return metadata;
   };
 
+  const base64ToBytes = (value) => {
+    const binary = atob(value);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+    return bytes;
+  };
+
+  const pendingConversions = new Map();
+  API._deliverConversion = (result) => {
+    const resolve = pendingConversions.get(result && result.id);
+    if (!resolve) return;
+    pendingConversions.delete(result.id);
+    resolve(result);
+  };
+
+  const postToHost = (payload) => {
+    window.webkit.messageHandlers.oxidezapSoundSticker.postMessage(JSON.stringify(payload));
+  };
+
+  const convertViaRust = async (request, seconds) => {
+    const id = crypto.randomUUID();
+    const result = new Promise((resolve, reject) => {
+      pendingConversions.set(id, resolve);
+      setTimeout(() => {
+        if (pendingConversions.delete(id)) reject(new Error('Media conversion timed out'));
+      }, 120000);
+    });
+    postToHost({
+      kind: 'convert-begin',
+      id,
+      visualName: request.visualName || 'visual',
+      visualMime: request.visual.type || 'application/octet-stream',
+      audioName: request.audioName || null,
+      audioMime: request.audio ? request.audio.type : null,
+      seconds,
+      pack: request.pack || '',
+      author: request.author || '',
+    });
+    const sendBytes = async (field, blob) => {
+      const encoded = bytesToBase64(new Uint8Array(await blob.arrayBuffer()));
+      for (let offset = 0; offset < encoded.length; offset += 65536) {
+        postToHost({ kind: 'convert-chunk', id, field, data: encoded.slice(offset, offset + 65536) });
+      }
+    };
+    await sendBytes('visual', request.visual);
+    if (request.audio) await sendBytes('audio', request.audio);
+    postToHost({ kind: 'convert-end', id });
+    const converted = await result;
+    if (converted.error) throw new Error(converted.error);
+    return converted;
+  };
+
+  const prepareWebp = async (webpBytes, oggBytes, pack, author) => {
+    const soundSha = await sha256Base64(oggBytes);
+    const parts = webpChunks(webpBytes).filter((part) => part.type !== 'EXIF');
+    const vp8x = parts.find((part) => part.type === 'VP8X');
+    if (vp8x) {
+      const data = new Uint8Array(vp8x.data);
+      data[0] |= 0x08;
+      vp8x.data = data;
+    }
+    const metadata = await stickerMetadata(pack, author, soundSha);
+    const webp = riff(concat(parts.map((part) => chunk(part.type, part.data))
+      .concat([chunk('EXIF', exifFor(metadata))])));
+    return { webp, ogg: oggBytes };
+  };
+
+  const sendPrepared = async (webp, ogg, seconds, mime, pack, author) => {
+    await waitForWhatsApp();
+    const gating = enableSoundStickers();
+    report('info', 'gating', { enabled: gating });
+    const stickerAudio = await uploadAudio(ogg, seconds, mime);
+    await sendSticker(webp, stickerAudio, { side: 512 });
+    report('info', 'sent', {
+      stickerBytes: webp.length, audioBytes: ogg.length, seconds,
+    });
+    return { ok: true, stickerBytes: webp.length, audioBytes: ogg.length, seconds };
+  };
+
   API.run = async (request) => {
     try {
       const visualBlob = request.visual;
@@ -613,64 +711,43 @@
       const seconds = Math.max(0.3, Math.min(60, Number(request.duration) || 10));
       const direct = /\.webp$/i.test(request.visualName || '')
         && /\.(ogg|opus)$/i.test(request.audioName || '');
-      let ogg;
-      let soundSha;
-      let duration;
-      let webp;
+      let webpBytes;
+      let oggBytes;
+      let audioMime = 'audio/ogg; codecs=opus';
+      let audioSeconds = seconds;
       if (direct) {
-        ogg = new Uint8Array(await audioBlob.arrayBuffer());
-        soundSha = await sha256Base64(ogg);
-        duration = seconds;
-        const parts = webpChunks(new Uint8Array(await visualBlob.arrayBuffer()))
-          .filter((part) => part.type !== 'EXIF');
-        const vp8x = parts.find((part) => part.type === 'VP8X');
-        if (vp8x) {
-          const data = new Uint8Array(vp8x.data);
-          data[0] |= 0x08;
-          vp8x.data = data;
-        }
-        const metadata = await stickerMetadata(request.pack, request.author, soundSha);
-        webp = riff(concat(parts.map((part) => chunk(part.type, part.data))
-          .concat([chunk('EXIF', exifFor(metadata))])));
-        report('info', 'direct-media', { webpBytes: webp.length, audioBytes: ogg.length });
+        webpBytes = new Uint8Array(await visualBlob.arrayBuffer());
+        oggBytes = new Uint8Array(await audioBlob.arrayBuffer());
+        audioMime = /\.(m4a|mp4|aac)$/i.test(request.audioName || '')
+          ? 'audio/m4a' : 'audio/ogg; codecs=opus';
+      } else if (window.webkit && window.webkit.messageHandlers
+        && window.webkit.messageHandlers.oxidezapSoundSticker) {
+        const converted = await convertViaRust(request, seconds);
+        webpBytes = base64ToBytes(converted.webp);
+        oggBytes = base64ToBytes(converted.ogg);
+        audioMime = converted.mime || audioMime;
+        audioSeconds = converted.seconds || seconds;
       } else {
         const audioBuffer = await decodeAudio(audioBlob, SAMPLE_RATE, 1);
-        duration = Math.min(seconds, audioBuffer.duration);
-        report('info', 'audio-ready', { seconds: duration });
-        ogg = await encodeOpus(audioBuffer);
-        soundSha = await sha256Base64(ogg);
-      }
-      if (ogg.length > MAX_AUDIO_BYTES) throw new Error('The audio is too large for a sound sticker');
-
-      if (!webp) {
+        oggBytes = await encodeOpus(audioBuffer);
+        audioMime = 'audio/ogg; codecs=opus';
         for (const candidate of request.sizes || [{ side: 512, fps: 15, quality: 0.72 }]) {
-          const options = {
+          const frames = await captureFrames(visualBlob, visualBlob.type, {
             side: candidate.side, fps: candidate.fps, quality: candidate.quality,
-            start: Number(request.start) || 0, duration,
-          };
-          const frames = await captureFrames(visualBlob, visualBlob.type, options, (done, total) => {
-            report('info', 'frames', { done, total });
-          });
+            start: Number(request.start) || 0, duration: Math.min(seconds, audioBuffer.duration),
+          }, (done, total) => report('info', 'frames', { done, total }));
           if (!frames.length) throw new Error('No frames could be extracted');
-          const metadata = await stickerMetadata(request.pack, request.author, soundSha);
-          webp = buildAnimatedWebp(frames, candidate.side, exifFor(metadata));
-          if (webp.length <= MAX_STICKER_BYTES) {
-            report('info', 'webp-ready', { bytes: webp.length, side: candidate.side, fps: candidate.fps, frames: frames.length });
-            break;
-          }
-          report('warn', 'webp-too-large', { bytes: webp.length, side: candidate.side });
-          webp = null;
+          const metadata = await stickerMetadata(request.pack, request.author,
+            await sha256Base64(oggBytes));
+          webpBytes = buildAnimatedWebp(frames, candidate.side, exifFor(metadata));
+          if (webpBytes.length <= MAX_STICKER_BYTES) break;
+          webpBytes = null;
         }
+        if (!webpBytes) throw new Error('The animation does not fit in 1 MB');
       }
-      if (!webp) throw new Error('The animation does not fit in 1 MB');
-
-      await waitForWhatsApp();
-      const gating = enableSoundStickers();
-      report('info', 'gating', { enabled: gating });
-      const stickerAudio = await uploadAudio(ogg, duration);
-      await sendSticker(webp, stickerAudio, { side: (request.sizes || [{}])[0].side || 512 });
-      report('info', 'sent', { stickerBytes: webp.length, audioBytes: ogg.length, seconds: duration });
-      return { ok: true, stickerBytes: webp.length, audioBytes: ogg.length, seconds: duration };
+      if (oggBytes.length > MAX_AUDIO_BYTES) throw new Error('The audio is too large for a sound sticker');
+      const prepared = await prepareWebp(webpBytes, oggBytes, request.pack, request.author);
+      return sendPrepared(prepared.webp, prepared.ogg, audioSeconds, audioMime, request.pack, request.author);
     } catch (error) {
       report('error', 'failed', { message: error && error.message ? error.message : String(error) });
       return { ok: false, error: error && error.message ? error.message : String(error) };

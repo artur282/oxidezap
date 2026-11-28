@@ -4177,6 +4177,7 @@ version = "0.1.4"
 dependencies = [
  "anyhow",
  "argon2",
+ "base64",
  "crossbeam-channel",
  "directories",
  "gdkx11",
