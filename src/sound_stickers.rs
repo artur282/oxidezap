@@ -3,9 +3,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use anyhow::{Context, Result, bail};
-use base64::Engine;
+use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use serde_json::Value;
 
 pub const MESSAGE_HANDLER: &str = "oxidezapSoundSticker";
@@ -42,6 +42,18 @@ pub enum PageMessage {
 }
 
 #[derive(Debug)]
+pub struct ConversionJobInput {
+    pub id: String,
+    pub visual_name: String,
+    pub visual_mime: String,
+    pub audio_name: Option<String>,
+    pub audio_mime: Option<String>,
+    pub seconds: f64,
+    pub pack: String,
+    pub author: String,
+}
+
+#[derive(Debug)]
 pub struct ConversionJob {
     pub id: String,
     pub visual_name: String,
@@ -69,30 +81,21 @@ pub struct ConversionJobs {
 }
 
 impl ConversionJobs {
-    pub fn begin(
-        &mut self,
-        id: &str,
-        visual_name: &str,
-        visual_mime: &str,
-        audio_name: Option<&str>,
-        audio_mime: Option<&str>,
-        seconds: f64,
-        pack: &str,
-        author: &str,
-    ) {
+    pub fn begin(&mut self, input: ConversionJobInput) {
+        let id = input.id;
         self.jobs.insert(
-            id.to_owned(),
+            id.clone(),
             ConversionJob {
-                id: id.to_owned(),
-                visual_name: visual_name.to_owned(),
-                visual_mime: visual_mime.to_owned(),
+                id,
+                visual_name: input.visual_name,
+                visual_mime: input.visual_mime,
                 visual: Vec::new(),
-                audio_name: audio_name.map(str::to_owned),
-                audio_mime: audio_mime.map(str::to_owned),
+                audio_name: input.audio_name,
+                audio_mime: input.audio_mime,
                 audio: Vec::new(),
-                seconds,
-                pack: pack.to_owned(),
-                author: author.to_owned(),
+                seconds: input.seconds,
+                pack: input.pack,
+                author: input.author,
             },
         );
     }
@@ -225,7 +228,7 @@ pub fn convert(job: &ConversionJob) -> Result<ConvertedMedia> {
     video_args.push("-map".into());
     video_args.push("0:v:0".into());
     video_args.push("-vf".into());
-    video_args.push(format!("fps=12,scale=512:512:flags=lanczos"));
+    video_args.push("fps=12,scale=512:512:flags=lanczos".into());
     video_args.push("-t".into());
     video_args.push(seconds.to_string());
     video_args.push("-c:v".into());
@@ -339,16 +342,16 @@ mod tests {
     #[test]
     fn conversion_protocol_round_trips_chunks() {
         let mut jobs = ConversionJobs::default();
-        jobs.begin(
-            "x1",
-            "clip.mp4",
-            "video/mp4",
-            Some("a.ogg"),
-            None,
-            5.5,
-            "P",
-            "A",
-        );
+        jobs.begin(ConversionJobInput {
+            id: "x1".into(),
+            visual_name: "clip.mp4".into(),
+            visual_mime: "video/mp4".into(),
+            audio_name: Some("a.ogg".into()),
+            audio_mime: None,
+            seconds: 5.5,
+            pack: "P".into(),
+            author: "A".into(),
+        });
         jobs.add_chunk("x1", "visual", &encode_base64(b"video"))
             .unwrap();
         jobs.add_chunk("x1", "audio", &encode_base64(b"audio"))
