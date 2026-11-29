@@ -788,6 +788,10 @@
       #oxidezap-sound-sticker-panel button.create { width: 100%; margin-top: 14px; padding: 9px;
         border: 0; border-radius: 18px; background: #00a884; color: #fff; font-weight: 600; cursor: pointer; }
       #oxidezap-sound-sticker-panel button.create:disabled { opacity: .5; cursor: default; }
+      #oxidezap-sound-sticker-panel button.clear { margin-top: 6px; padding: 4px 10px;
+        border: 1px solid #3b4a54; border-radius: 6px; background: transparent;
+        color: #8696a0; cursor: pointer; }
+      #oxidezap-sound-sticker-panel button.clear:hover { color: #e9edef; border-color: #8696a0; }
       #oxidezap-sound-sticker-status { margin-top: 10px; min-height: 18px; color: #8696a0; }
       #oxidezap-sound-sticker-status.error { color: #ff6b6b; }
       #oxidezap-sound-sticker-button.in-header { position: static; width: 40px; height: 40px;
@@ -811,10 +815,21 @@
     const pack = element('input', { type: 'text', id: 'oxidezap-pack', placeholder: 'Sticker pack (optional)' });
     const author = element('input', { type: 'text', id: 'oxidezap-author', placeholder: 'Author (optional)' });
     const create = element('button', { class: 'create', type: 'button', text: 'Create and send' });
+    const clear = element('button', {
+      class: 'clear', type: 'button', title: 'Clear selected files', text: 'Clear files',
+      onclick: () => {
+        visual.value = '';
+        audio.value = '';
+        status.textContent = '';
+        status.classList.remove('error');
+        create.disabled = false;
+      },
+    });
     const panel = element('div', { id: 'oxidezap-sound-sticker-panel', hidden: 'hidden' },
       element('strong', { text: 'Sound sticker' }),
       element('label', { text: 'Video, GIF or image' }), visual,
       element('label', { text: 'Audio (optional — defaults to the video sound)' }), audio,
+      clear,
       element('label', { text: 'Seconds' }), duration,
       element('label', { text: 'Pack' }), pack,
       element('label', { text: 'Author' }), author,

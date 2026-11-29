@@ -3,7 +3,7 @@
 OxideZap can create WhatsApp sound stickers directly from the open WhatsApp Web
 page. A speaker button next to the green settings icon opens a panel where you
 pick a video, GIF or image, optionally an audio file, and press
-"Create and send".
+"Create and send". "Clear files" resets both selections.
 
 ## How it works
 
