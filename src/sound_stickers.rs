@@ -60,10 +60,15 @@ pub struct ConversionJob {
     pub visual_mime: String,
     pub visual: Vec<u8>,
     pub audio_name: Option<String>,
+    /// Carried from the page's conversion request so the job keeps the full
+    /// sticker metadata, even while nothing downstream reads it yet.
+    #[allow(dead_code)]
     pub audio_mime: Option<String>,
     pub audio: Vec<u8>,
     pub seconds: f64,
+    #[allow(dead_code)]
     pub pack: String,
+    #[allow(dead_code)]
     pub author: String,
 }
 
