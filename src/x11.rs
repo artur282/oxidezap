@@ -243,6 +243,31 @@ impl X11 {
         reply.value32()?.next()
     }
 
+    /// Gives an override-redirect window the X input focus. The window
+    /// manager ignores those windows, so EWMH activation cannot focus them.
+    pub fn focus_window(&self, window: Window) -> Result<()> {
+        use x11rb::protocol::xproto::InputFocus;
+
+        self.conn
+            .set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME)?
+            .check()?;
+        Ok(())
+    }
+
+    /// Finds a window by its `WM_CLASS`, used for GPUI windows such as the
+    /// command palette that stay out of the window manager's hands.
+    pub fn find_window_by_class(&self, class: &str) -> Result<Option<Window>> {
+        for window in self.children()? {
+            if self
+                .class_of(window)
+                .is_some_and(|value| value.eq_ignore_ascii_case(class))
+            {
+                return Ok(Some(window));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn class_of(&self, window: Window) -> Option<String> {
         let reply = self
             .conn

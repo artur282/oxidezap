@@ -4925,6 +4925,27 @@ fn open_command_palette_deferred(
                 model.pending_command_palette = false;
                 model.command_palette = Some(handle);
             });
+            // Opening the window does not move the X input focus, so the
+            // WebKit view would keep every keystroke meant for the palette.
+            if let Err(error) = handle.update(cx, |_, window, _| window.activate_window()) {
+                warn!(%error, "could not focus the command palette");
+            }
+            // The palette is override-redirect, so the window manager never
+            // focuses it. Give it the X input focus directly.
+            match model
+                .read(cx)
+                .x11
+                .find_window_by_class("oxidezap-palette")
+            {
+                Ok(Some(xid)) => {
+                    let x11 = &model.read(cx).x11;
+                    if let Err(error) = x11.focus_window(xid) {
+                        warn!(%error, "could not focus the command palette window");
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => warn!(%error, "could not find the command palette window"),
+            }
         }
         Err(error) => {
             error!(%error, "could not open the command palette");
