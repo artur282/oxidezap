@@ -1,7 +1,7 @@
 # OxideZap agent notes
 
 This file holds project-specific build rules. See `README.md` for product
-features and `docs/webkitgtk-webrtc.md` for the calling/WebRTC diagnosis.
+features.
 
 ## Build and verification
 
@@ -11,7 +11,35 @@ features and `docs/webkitgtk-webrtc.md` for the calling/WebRTC diagnosis.
   `PKG_CONFIG_PATH=/tmp/opencode/pkgconfig/ RUST_FONTCONFIG_DLOPEN=1 cargo test`
   (the stub `.pc` files and library symlinks live in `/tmp/opencode/pkgconfig`
   and `/tmp/opencode/stublib` for this workspace).
-- Only the user commits and pushes. Do not run `git commit` or `git push`.
+- Commits and pushes are allowed. Every commit and push must be based on a feature; do not commit unrelated changes together.
+- Push authorization is required only for projects under `/home/arthur/Documentos/Desarrollo/trabajo`.
+- For projects under `/home/arthur/Documentos/Desarrollo/personal`, every committed and pushed feature must be linked to an issue. Create the issue first if it does not exist.
+
+## Git workflow
+
+- **Work only on `main`.** No feature branches: features land as commits on
+  `main`.
+- **One feature, many commits.** Split each feature into a series of commits so
+  every step is a separate checkpoint that can be inspected or reverted on its
+  own. Keep each commit a coherent, buildable step; never mix unrelated changes
+  in one commit.
+- **Open the issue before starting, close it when done.** A feature starts by
+  creating its issue, and that issue is closed once the feature is finished.
+- **Release after the session's issues are closed.** When every issue opened in
+  the session is closed, run the release.
+
+### Release
+
+The release workflow (`.github/workflows/release.yml`) runs on any `v*` tag
+push and publishes the archive plus the Flatpak and AppImage bundles. The steps
+are:
+
+1. Bump `version` in `Cargo.toml` and refresh `Cargo.lock`.
+2. Update the release notes in `packaging/oxidezap.metainfo.xml`, the version
+   references in `README.md`, and add the `vX.Y.Z` entry to the roadmap list
+   at the end of `README.md`.
+3. Commit as `chore(release): bump version to X.Y.Z`.
+4. Tag `vX.Y.Z` and push the tag.
 
 ## Fast Rust iteration with Blaze
 

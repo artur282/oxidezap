@@ -573,11 +573,11 @@ GPUI window (taskbar entry)
   geometry synchronized every 100 ms
 ```
 
-- **GPUI Fast 0.1.15** owns the native shell, retained-mode views, settings window, lock window, tray, notifications, global shortcut, and the main event loop. See [`docs/gpui-fast.md`](docs/gpui-fast.md) for the version policy, A/B method, and rollback.
+- **GPUI Fast 0.1.15** owns the native shell, retained-mode views, settings window, lock window, tray, notifications, global shortcut, and the main event loop.
 - **WebKitGTK** owns the WhatsApp Web page on a dedicated thread with its own GLib loop.
 - The GTK window is a **borderless transient** of the GPUI window (`WM_TRANSIENT_FOR`) with `skip_taskbar` and `skip_pager` set. It is positioned below the 42 px GPUI titlebar and resized to match the GPUI content area, with a 4 px inset so the GPUI edge-resize handles remain reachable.
 - The overlay geometry is synchronized **every 100 ms** by reading the GPUI window geometry over X11 and moving or resizing the GTK window when it drifts.
-- **Window composition is experimental.** The GPUI Fast composition path exists behind `OXIDEZAP_COMPOSITION=1`, but GTK's foreign-window embedding currently aborts on this stack; the transient overlay remains the default. See #38 in [`docs/gpui-fast.md`](docs/gpui-fast.md).
+- **Window composition is experimental.** The GPUI Fast composition path exists behind `OXIDEZAP_COMPOSITION=1`, but GTK's foreign-window embedding currently aborts on this stack; the transient overlay remains the default. See issue #38.
 - **Accounts are isolated** with separate `WebKitWebsiteDataManager` data and cache directories.
 - On a Wayland session the application runs through **XWayland**, because embedding a foreign GTK surface into a Wayland client is not portable. Native Wayland support is on the roadmap.
 
