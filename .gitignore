@@ -7,3 +7,8 @@
 *.swp
 .DS_Store
 .atl/
+
+# Local-only docs: kept on disk, never committed
+/docs/
+/odd/
+/.github/pull_request_template.md
