@@ -9,6 +9,7 @@
 
 use anyhow::{Context, Result};
 use x11rb::connection::{Connection, RequestConnection};
+use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask,
     MapState, PropMode, StackMode, Window,
@@ -17,8 +18,25 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::paths::APP_ID;
+use crate::settings::{MonitorArea, SavedBounds};
 
 pub const ACCOUNT_ATOM: &str = "_OXIDEZAP_ACCOUNT";
+
+/// The overlap of two rectangles, ignoring slivers that cannot fit a window.
+fn intersect_bounds(a: &SavedBounds, b: &SavedBounds) -> Option<SavedBounds> {
+    let left = a.x.max(b.x);
+    let top = a.y.max(b.y);
+    let right = (a.x + a.width).min(b.x + b.width);
+    let bottom = (a.y + a.height).min(b.y + b.height);
+    let width = right - left;
+    let height = bottom - top;
+    (width >= 200.0 && height >= 200.0).then_some(SavedBounds {
+        x: left,
+        y: top,
+        width,
+        height,
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Geometry {
@@ -113,6 +131,7 @@ pub struct X11 {
     utf8_string_atom: Atom,
     window_type_atom: Atom,
     window_type_utility_atom: Atom,
+    workarea_atom: Atom,
 }
 
 impl X11 {
@@ -138,6 +157,7 @@ impl X11 {
             .intern_atom(false, b"_NET_WM_WINDOW_TYPE_UTILITY")?
             .reply()?
             .atom;
+        let workarea_atom = conn.intern_atom(false, b"_NET_WORKAREA")?.reply()?.atom;
         Ok(Self {
             conn,
             root,
@@ -148,6 +168,7 @@ impl X11 {
             utf8_string_atom,
             window_type_atom,
             window_type_utility_atom,
+            workarea_atom,
         })
     }
 
@@ -242,6 +263,78 @@ impl X11 {
             .translate_coordinates(window, self.root, 0, 0)?
             .reply()?;
         Ok((i32::from(reply.dst_x), i32::from(reply.dst_y)))
+    }
+
+    /// Physical monitor geometry from XRandR.
+    ///
+    /// GPUI exposes one rectangle for the whole virtual desktop on X11, so a
+    /// restored position can land in an area no monitor covers. XRandR reports
+    /// the real screens and lets the restore path keep the titlebar visible.
+    pub fn monitor_areas(&self) -> Vec<MonitorArea> {
+        let Ok(cookie) = self.conn.randr_get_monitors(self.root, true) else {
+            return Vec::new();
+        };
+        let Ok(reply) = cookie.reply() else {
+            return Vec::new();
+        };
+        let workarea = self.workarea();
+        reply
+            .monitors
+            .into_iter()
+            .filter(|monitor| monitor.width > 0 && monitor.height > 0)
+            .map(|monitor| {
+                let bounds = SavedBounds {
+                    x: f32::from(monitor.x),
+                    y: f32::from(monitor.y),
+                    width: f32::from(monitor.width),
+                    height: f32::from(monitor.height),
+                };
+                MonitorArea {
+                    key: self
+                        .atom_name(monitor.name)
+                        .unwrap_or_else(|| format!("monitor-{}", monitor.name)),
+                    // The window manager pushes a window that overflows the work
+                    // area upwards, which can move its titlebar off-screen. The
+                    // work area keeps the restored size inside the usable screen.
+                    bounds: workarea
+                        .as_ref()
+                        .and_then(|area| intersect_bounds(&bounds, area))
+                        .unwrap_or(bounds),
+                }
+            })
+            .collect()
+    }
+
+    /// The EWMH work area for the current desktop, without reserved panels.
+    fn workarea(&self) -> Option<SavedBounds> {
+        let reply = self
+            .conn
+            .get_property(
+                false,
+                self.root,
+                self.workarea_atom,
+                AtomEnum::CARDINAL,
+                0,
+                4,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        let values: Vec<u32> = reply.value32()?.collect();
+        let [x, y, width, height] = values.as_slice() else {
+            return None;
+        };
+        (*width > 0 && *height > 0).then_some(SavedBounds {
+            x: *x as f32,
+            y: *y as f32,
+            width: *width as f32,
+            height: *height as f32,
+        })
+    }
+
+    fn atom_name(&self, atom: Atom) -> Option<String> {
+        let reply = self.conn.get_atom_name(atom).ok()?.reply().ok()?;
+        Some(String::from_utf8_lossy(&reply.name).into_owned())
     }
 
     pub fn geometry(&self, window: Window) -> Result<Geometry> {
@@ -405,6 +498,58 @@ impl X11 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_work_area_removes_reserved_panel_space() {
+        let monitor = SavedBounds {
+            x: 0.0,
+            y: 218.0,
+            width: 1360.0,
+            height: 768.0,
+        };
+        let workarea = SavedBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 3280.0,
+            height: 946.0,
+        };
+
+        assert_eq!(
+            intersect_bounds(&monitor, &workarea),
+            Some(SavedBounds {
+                x: 0.0,
+                y: 218.0,
+                width: 1360.0,
+                height: 728.0,
+            })
+        );
+    }
+
+    #[test]
+    fn a_monitor_outside_the_work_area_is_kept() {
+        let monitor = SavedBounds {
+            x: 1360.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let workarea = SavedBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 3280.0,
+            height: 946.0,
+        };
+
+        assert_eq!(
+            intersect_bounds(&monitor, &workarea),
+            Some(SavedBounds {
+                x: 1360.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 946.0,
+            })
+        );
+    }
 
     fn window(id: Window, title: &str) -> WindowInfo {
         WindowInfo {

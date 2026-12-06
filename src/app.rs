@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::thread;
@@ -158,10 +159,8 @@ fn clamp_to_available_monitors(bounds: &SavedBounds, monitors: &[MonitorArea]) -
 }
 
 /// The monitor list GPUI exposes. X11 reports one screen for the whole virtual
-/// desktop, so `restore_account_bounds` treats it as a single monitor there and
-/// still clamps windows into it; platforms with several displays get one entry
-/// per display and are restored per monitor.
-fn monitor_areas(cx: &App) -> Vec<MonitorArea> {
+/// desktop, so this is only the fallback when XRandR cannot answer.
+fn display_monitor_areas(cx: &App) -> Vec<MonitorArea> {
     cx.displays()
         .iter()
         .enumerate()
@@ -176,6 +175,21 @@ fn monitor_areas(cx: &App) -> Vec<MonitorArea> {
             }
         })
         .collect()
+}
+
+/// Prefers the physical monitors over the single virtual desktop GPUI reports
+/// on X11. Clamping a restored window into the virtual rectangle can still
+/// leave its titlebar above the only screen.
+fn choose_monitor_areas(randr: Vec<MonitorArea>, displays: Vec<MonitorArea>) -> Vec<MonitorArea> {
+    if randr.is_empty() {
+        displays
+    } else {
+        randr
+    }
+}
+
+fn monitor_areas(randr: Vec<MonitorArea>, cx: &App) -> Vec<MonitorArea> {
+    choose_monitor_areas(randr, display_monitor_areas(cx))
 }
 
 /// Sends an EWMH `_NET_WM_STATE` client message to add or remove up to two
@@ -1110,6 +1124,10 @@ pub struct AppModel {
     account_windows: HashMap<String, WindowHandle<AccountWindow>>,
     account_xids: HashMap<String, u32>,
     composition_xids: HashMap<String, u32>,
+    /// Restored bounds to re-apply once the window is mapped. The window
+    /// manager may ignore the position requested at creation and place the
+    /// window itself, which can leave the titlebar off-screen.
+    pending_window_bounds: RefCell<HashMap<String, SavedBounds>>,
     crash_recovery: HashMap<String, CrashRecovery>,
     connection: HashMap<String, ConnectionTracker>,
     active_downloads: HashMap<String, u32>,
@@ -1236,6 +1254,7 @@ impl AppModel {
             account_windows: HashMap::new(),
             account_xids: HashMap::new(),
             composition_xids: HashMap::new(),
+            pending_window_bounds: RefCell::new(HashMap::new()),
             crash_recovery: HashMap::new(),
             connection: HashMap::new(),
             active_downloads: HashMap::new(),
@@ -2102,6 +2121,9 @@ impl AppModel {
         if let Err(error) = set_window_min_size(&self.x11, xid, min_width, min_height) {
             warn!(%error, "could not update the window minimum size");
         }
+        if let Some(bounds) = self.pending_window_bounds.borrow_mut().remove(account_id) {
+            self.configure_window(account_id, &bounds);
+        }
     }
 
     pub fn set_always_on_top(&mut self, account_id: &str, enabled: bool, cx: &mut Context<Self>) {
@@ -2134,7 +2156,7 @@ impl AppModel {
         if account.mini_mode == enabled {
             return;
         }
-        let monitors = monitor_areas(cx);
+        let monitors = monitor_areas(self.x11.monitor_areas(), cx);
         let handle = self.account_windows.get(account_id).copied();
         let current = handle.and_then(|handle| {
             handle
@@ -3897,7 +3919,7 @@ impl AppModel {
     ) {
         let bounds = window.bounds();
         let maximized = window.is_maximized();
-        let monitors = monitor_areas(cx);
+        let monitors = monitor_areas(self.x11.monitor_areas(), cx);
         self.remember_window_bounds(account_id, bounds, maximized, &monitors);
         self.save_settings(cx);
         self.pending_shares.remove(account_id);
@@ -4689,7 +4711,7 @@ impl AppModel {
             .iter()
             .map(|(id, handle)| (id.clone(), *handle))
             .collect();
-        let monitors = monitor_areas(cx);
+        let monitors = monitor_areas(self.x11.monitor_areas(), cx);
         for (id, handle) in windows {
             if let Ok((bounds, maximized)) =
                 handle.update(cx, |_, window, _| (window.bounds(), window.is_maximized()))
@@ -4933,7 +4955,7 @@ fn open_account_window_deferred(model: Entity<AppModel>, account_id: String, cx:
         return;
     };
 
-    let monitors = monitor_areas(cx);
+    let monitors = monitor_areas(model.read(cx).x11.monitor_areas(), cx);
     let window_bounds = if account.mini_mode {
         let mini = account
             .mini_bounds
@@ -4941,6 +4963,12 @@ fn open_account_window_deferred(model: Entity<AppModel>, account_id: String, cx:
             .filter(SavedBounds::is_usable)
             .map(|bounds| clamp_to_available_monitors(&bounds, &monitors))
             .unwrap_or_else(|| mini_bounds(account.bounds.as_ref(), &monitors));
+        model.update(cx, |model, _| {
+            model
+                .pending_window_bounds
+                .borrow_mut()
+                .insert(account_id.clone(), mini.clone());
+        });
         window_bounds(&mini)
     } else if remember_bounds {
         let fallback = default_saved_bounds(&monitors);
@@ -4952,6 +4980,12 @@ fn open_account_window_deferred(model: Entity<AppModel>, account_id: String, cx:
         if account.maximized {
             WindowBounds::Maximized(bounds)
         } else {
+            model.update(cx, |model, _| {
+                model
+                    .pending_window_bounds
+                    .borrow_mut()
+                    .insert(account_id.clone(), saved.clone());
+            });
             WindowBounds::Windowed(bounds)
         }
     } else {
@@ -4960,6 +4994,12 @@ fn open_account_window_deferred(model: Entity<AppModel>, account_id: String, cx:
             cx,
         )
     };
+    debug!(
+        ?window_bounds,
+        monitors = ?monitors,
+        mini_mode = account.mini_mode,
+        "opening the account window"
+    );
     let (min_width, min_height) = if account.mini_mode {
         (MINI_MIN_WIDTH, MINI_MIN_HEIGHT)
     } else {
@@ -6225,6 +6265,56 @@ mod tests {
                 height: 780.0,
             }
         );
+    }
+
+    #[test]
+    fn physical_monitors_win_over_the_virtual_desktop() {
+        let physical = vec![MonitorArea {
+            key: "HDMI-A-0".to_string(),
+            bounds: SavedBounds {
+                x: 0.0,
+                y: 218.0,
+                width: 1360.0,
+                height: 768.0,
+            },
+        }];
+
+        assert_eq!(
+            choose_monitor_areas(physical.clone(), test_monitors()),
+            physical
+        );
+    }
+
+    #[test]
+    fn monitor_selection_falls_back_to_gpui_displays() {
+        assert_eq!(
+            choose_monitor_areas(Vec::new(), test_monitors()),
+            test_monitors()
+        );
+    }
+
+    #[test]
+    fn a_restored_window_keeps_its_titlebar_on_a_smaller_monitor() {
+        let physical = vec![MonitorArea {
+            key: "HDMI-A-0".to_string(),
+            bounds: SavedBounds {
+                x: 0.0,
+                y: 218.0,
+                width: 1360.0,
+                height: 728.0,
+            },
+        }];
+        let saved = SavedBounds {
+            x: 50.0,
+            y: 165.0,
+            width: 1216.0,
+            height: 781.0,
+        };
+
+        let restored = clamp_to_available_monitors(&saved, &physical);
+
+        assert_eq!(restored.y, 218.0);
+        assert_eq!(restored.height, 728.0);
     }
 
     #[test]
