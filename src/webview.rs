@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
+use glib::translate::{from_glib_full, ToGlibPtr};
 use gtk::prelude::*;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -21,7 +22,9 @@ use webkit2gtk::{
     WebViewExtManual, WebsiteDataManagerExt,
 };
 use x11rb::connection::Connection as _;
-use x11rb::protocol::xproto::{ConnectionExt as _, CreateWindowAux, WindowClass};
+use x11rb::protocol::xproto::{
+    ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, WindowClass,
+};
 
 use crate::app::downloads::{
     discard_empty_reservation, sanitize_filename, DownloadLayout, DOWNLOAD_PROGRESS_INTERVAL,
@@ -170,6 +173,11 @@ pub enum GtkEvent {
     SuspendRefused {
         account_id: String,
         reason: SuspendRefusal,
+    },
+    /// Window composition could not embed WebKit for this account, so the GTK
+    /// thread fell back to the transient overlay.
+    CompositionUnavailable {
+        account_id: String,
     },
     Error {
         account_id: String,
@@ -517,6 +525,7 @@ pub fn spawn(
                 last_overlay_sync: Instant::now(),
                 connection_poll: Rc::new(Cell::new(PerformanceCadence::NORMAL.connection_report)),
                 media_transfers: Rc::new(RefCell::new(HashMap::new())),
+                pending_composition_bounds: HashMap::new(),
             }));
 
             let command_state = state.clone();
@@ -595,6 +604,10 @@ struct GtkState {
     /// Media transfers currently streaming from a page into the download
     /// pipeline. Keyed by the page-generated transfer id.
     media_transfers: Rc<RefCell<HashMap<String, MediaTransfer>>>,
+    /// Composition sizes requested before the account's GTK view existed. The
+    /// account window renders and reports its content size before the WebKit
+    /// view is created, so the size is kept here and applied by `Create`.
+    pending_composition_bounds: HashMap<String, (i32, i32)>,
 }
 
 struct WebEntry {
@@ -605,6 +618,9 @@ struct WebEntry {
     /// this XID is valid.
     parent_xid: Option<u32>,
     composition_xid: Option<u32>,
+    /// Owns the X connection that created the composition container, so the
+    /// container outlives the embedded GTK window.
+    composition_container: Option<CompositionContainer>,
     visible: bool,
     scale: f32,
     zoom: f64,
@@ -634,9 +650,14 @@ impl WebEntry {
     /// Closes the GTK window and lets its delete-event handler destroy the
     /// view. The flag distinguishes this deliberate close from a window
     /// manager request, which must be reported to the app instead.
-    fn close(&self) {
+    ///
+    /// `gtk_window_close` destroys the window synchronously, so the composition
+    /// container can be released right after it: its X connection must never
+    /// outlive the GTK window that GDK embedded in it.
+    fn close(&mut self) {
         self.closing.set(true);
         self.window.close();
+        self.composition_container.take();
     }
 
     fn set_parent_xid(&mut self, xid: u32) {
@@ -758,14 +779,28 @@ fn handle_command(command: GtkCommand, state: &mut GtkState) {
                 state.media_transfers.clone(),
             ) {
                 Ok(mut entry) => {
+                    if composition_xid.is_some() && entry.composition_xid.is_none() {
+                        let _ = state.events.send(GtkEvent::CompositionUnavailable {
+                            account_id: account_id.clone(),
+                        });
+                    }
                     if let Some(parent_xid) = parent_xid {
                         entry.set_parent_xid(parent_xid);
                     }
-                    if let Some(previous) = state.entries.remove(&account_id) {
+                    if let Some(mut previous) = state.entries.remove(&account_id) {
                         previous.close();
                     }
                     let xid = entry.xid;
                     state.entries.insert(account_id.clone(), entry);
+                    if let Some((width, height)) =
+                        state.pending_composition_bounds.remove(&account_id)
+                    {
+                        if let Some(entry) = state.entries.get(&account_id) {
+                            if entry.composition_xid.is_some() {
+                                apply_embedded_bounds(entry, width, height);
+                            }
+                        }
+                    }
                     state.proxy = proxy;
                     state.appearance = appearance;
                     state.media_actions = media_actions;
@@ -797,16 +832,22 @@ fn handle_command(command: GtkCommand, state: &mut GtkState) {
             account_id,
             width,
             height,
-        } => {
-            if let Some(entry) = state.entries.get(&account_id) {
-                if entry.composition_xid.is_some() {
-                    entry.window.resize(width, height);
-                    if let Some(gdk_window) = entry.window.window() {
-                        gdk_window.move_resize(0, 0, width, height);
-                    }
-                }
+        } => match state.entries.get(&account_id) {
+            Some(entry) if entry.composition_xid.is_some() => {
+                debug!(%account_id, width, height, "embedded bounds for an open view");
+                apply_embedded_bounds(entry, width, height);
             }
-        }
+            // The account window reports its size before the WebKit view is
+            // created. Keep it so `Create` can size the container instead of
+            // leaving it at the 800x600 default.
+            None => {
+                debug!(%account_id, width, height, "embedding bounds stored for Create");
+                state
+                    .pending_composition_bounds
+                    .insert(account_id, (width, height));
+            }
+            _ => {}
+        },
         GtkCommand::SetZoom { account_id, zoom } => {
             if let Some(entry) = state.entries.get_mut(&account_id) {
                 entry.zoom = zoom;
@@ -999,7 +1040,7 @@ fn handle_command(command: GtkCommand, state: &mut GtkState) {
             // WebKitGTK 2.0.2 does not expose a coordinated
             // `WebsiteDataManager::clear`, so removing the view and letting the
             // web process release its files is the supported path.
-            if let Some(entry) = state.entries.remove(&account_id) {
+            if let Some(mut entry) = state.entries.remove(&account_id) {
                 if let Some(context) = entry.webview.context() {
                     context.clear_cache();
                 }
@@ -1033,7 +1074,7 @@ fn handle_command(command: GtkCommand, state: &mut GtkState) {
             }
         }
         GtkCommand::Close { account_id } => {
-            if let Some(entry) = state.entries.remove(&account_id) {
+            if let Some(mut entry) = state.entries.remove(&account_id) {
                 entry.close();
             }
         }
@@ -1054,7 +1095,7 @@ fn handle_command(command: GtkCommand, state: &mut GtkState) {
                     // WebKit terminate the web process, which is what releases
                     // the memory. The WebsiteDataManager profile stays on disk
                     // and a later Create command reuses it.
-                    if let Some(entry) = state.entries.remove(&account_id) {
+                    if let Some(mut entry) = state.entries.remove(&account_id) {
                         entry.close();
                     }
                     info!(%account_id, "suspended the WebKit view");
@@ -1080,7 +1121,7 @@ fn handle_command(command: GtkCommand, state: &mut GtkState) {
             }
         }
         GtkCommand::Quit => {
-            for (_, entry) in state.entries.drain() {
+            for (_, mut entry) in state.entries.drain() {
                 entry.close();
             }
             gtk::main_quit();
@@ -1088,52 +1129,170 @@ fn handle_command(command: GtkCommand, state: &mut GtkState) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn create_composition_container(parent_xid: u32) -> Result<u32> {
-    let (connection, screen_num) =
-        x11rb::connect(None).context("could not connect to X11 for composition")?;
-    let _screen = &connection.setup().roots[screen_num];
-    let parent_depth = connection
-        .get_geometry(parent_xid)
-        .context("could not inspect the composition surface")?
-        .reply()
-        .context("could not read the composition surface geometry")?
-        .depth;
-    let parent_visual = connection
-        .get_window_attributes(parent_xid)
-        .context("could not inspect the composition surface attributes")?
-        .reply()
-        .context("could not read the composition surface attributes")?
-        .visual;
-    let window = connection
-        .generate_id()
-        .context("could not allocate a composition container id")?;
-    connection
-        .create_window(
-            parent_depth,
-            window,
-            parent_xid,
-            0,
-            0,
-            800,
-            600,
-            0,
-            WindowClass::INPUT_OUTPUT,
-            parent_visual,
-            &CreateWindowAux::new(),
-        )
-        .context("could not create the composition container")?
-        .check()
-        .context("X11 rejected the composition container")?;
-    connection
-        .map_window(window)
-        .context("could not map the composition container")?
-        .check()
-        .context("X11 rejected mapping the composition container")?;
-    connection
-        .flush()
-        .context("could not flush the composition container")?;
-    Ok(window)
+/// The X11 window that hosts one account's WebKit page inside the GPUI
+/// window-composition surface.
+///
+/// The container is created on its own X connection, and closing that
+/// connection destroys every resource the client created. Dropping the
+/// connection while the embedded GTK window is still alive would leave GDK
+/// pointing at a dead XID and abort the process, so this handle lives inside
+/// [`WebEntry`] and is only released once the GTK window is gone.
+struct CompositionContainer {
+    connection: x11rb::rust_connection::RustConnection,
+    xid: u32,
+}
+
+impl CompositionContainer {
+    fn create(parent_xid: u32) -> Result<Self> {
+        let (connection, screen_num) =
+            x11rb::connect(None).context("could not connect to X11 for composition")?;
+        let _screen = &connection.setup().roots[screen_num];
+        let parent_depth = connection
+            .get_geometry(parent_xid)
+            .context("could not inspect the composition surface")?
+            .reply()
+            .context("could not read the composition surface geometry")?
+            .depth;
+        let parent_visual = connection
+            .get_window_attributes(parent_xid)
+            .context("could not inspect the composition surface attributes")?
+            .reply()
+            .context("could not read the composition surface attributes")?
+            .visual;
+        let window = connection
+            .generate_id()
+            .context("could not allocate a composition container id")?;
+        connection
+            .create_window(
+                parent_depth,
+                window,
+                parent_xid,
+                0,
+                0,
+                800,
+                600,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                parent_visual,
+                &CreateWindowAux::new(),
+            )
+            .context("could not create the composition container")?
+            .check()
+            .context("X11 rejected the composition container")?;
+        connection
+            .map_window(window)
+            .context("could not map the composition container")?
+            .check()
+            .context("X11 rejected mapping the composition container")?;
+        connection
+            .flush()
+            .context("could not flush the composition container")?;
+        Ok(Self {
+            connection,
+            xid: window,
+        })
+    }
+}
+
+impl Drop for CompositionContainer {
+    fn drop(&mut self) {
+        match self.connection.destroy_window(self.xid) {
+            Ok(cookie) => {
+                if let Err(error) = cookie.check() {
+                    debug!(%error, "could not destroy the composition container");
+                }
+            }
+            Err(error) => {
+                debug!(%error, "could not reach X11 to destroy the composition container");
+            }
+        }
+        let _ = self.connection.flush();
+    }
+}
+
+/// Wraps the composition container in a GDK window so GTK can embed into it.
+///
+/// `gdk_x11_window_foreign_new_for_display` returns `NULL` when the XID cannot
+/// be wrapped, but gdkx11 0.18 exposes the result as a non-optional wrapper.
+/// Handing that null object to `gtk_widget_set_window` aborts the process inside
+/// GTK, so the raw pointer is checked here instead.
+fn wrap_composition_window(display: &gdkx11::X11Display, xid: u32) -> Result<gtk::gdk::Window> {
+    let pointer = unsafe {
+        gdkx11::ffi::gdk_x11_window_foreign_new_for_display(display.to_glib_none().0, xid as u64)
+    };
+    if pointer.is_null() {
+        return Err(anyhow!(
+            "GDK could not wrap the composition container {xid}"
+        ));
+    }
+    Ok(unsafe { from_glib_full(pointer) })
+}
+
+/// Applies a composition content size to an embedded entry. GTK reallocates the
+/// embedded WebView from its own size request, while GDK updates the foreign
+/// window's tracked geometry on `move_resize` because the container is
+/// override-redirect. The X request is repeated on the owning connection so the
+/// container size never depends on GDK's bookkeeping.
+fn apply_embedded_bounds(entry: &WebEntry, width: i32, height: i32) {
+    let Some(container) = &entry.composition_container else {
+        return;
+    };
+    let width = width.max(1);
+    let height = height.max(1);
+    entry.window.resize(width, height);
+    if let Some(gdk_window) = entry.window.window() {
+        gdk_window.move_resize(0, 0, width, height);
+    }
+    // A foreign toplevel never receives the ConfigureNotify GTK uses to
+    // reallocate its children, so the allocation is applied directly.
+    entry
+        .window
+        .size_allocate(&gtk::Allocation::new(0, 0, width, height));
+    match container.connection.configure_window(
+        container.xid,
+        &ConfigureWindowAux::new()
+            .x(0)
+            .y(0)
+            .width(width as u32)
+            .height(height as u32),
+    ) {
+        Ok(cookie) => {
+            if let Err(error) = cookie.check() {
+                debug!(%error, "could not resize the composition container");
+            }
+        }
+        Err(error) => debug!(%error, "could not reach X11 to resize the composition container"),
+    }
+    let _ = container.connection.flush();
+    debug!(
+        container = container.xid,
+        width, height, "resized the composition container"
+    );
+}
+
+/// Embeds the WebKit toplevel in the account's composition surface. Every
+/// fallible step runs before the GTK window is modified, so a failure lets the
+/// caller fall back to the transient overlay without a half-realized window.
+fn embed_in_composition(
+    window: &gtk::Window,
+    parent_xid: u32,
+) -> Result<(u32, CompositionContainer)> {
+    let container = CompositionContainer::create(parent_xid)?;
+    let display =
+        gtk::gdk::Display::default().context("no GDK display for the composition surface")?;
+    let display = display
+        .downcast::<gdkx11::X11Display>()
+        .map_err(|_| anyhow!("the GDK display is not X11"))?;
+    let parent = wrap_composition_window(&display, container.xid)?;
+    // GDK only tracks a foreign window's geometry while it is marked
+    // override-redirect (`window_x11_move_resize`); without the flag the
+    // embedded WebView keeps clipping at the size the container had when GDK
+    // wrapped it.
+    parent.set_override_redirect(true);
+    window.set_has_window(true);
+    window.connect_realize(move |window| window.set_window(parent.clone()));
+    window.realize();
+    Ok((container.xid, container))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1269,20 +1428,25 @@ fn create_entry(
     let (overlay, drop_hint) = build_drop_overlay(&webview);
     setup_drop_target(&webview, account_id, drop_paste, drop_hint, drop_events);
 
+    let mut composition_container = None;
     let embedded_xid = if let Some(parent_xid) = composition_xid {
-        let container_xid = create_composition_container(parent_xid)?;
-        let display =
-            gtk::gdk::Display::default().context("no GDK display for the composition surface")?;
-        let display = display
-            .downcast::<gdkx11::X11Display>()
-            .map_err(|_| anyhow!("the GDK display is not X11"))?;
-        let parent = gdkx11::X11Window::foreign_new_for_display(&display, container_xid as u64);
-        window.set_has_window(true);
-        window.connect_realize(move |window| window.set_window(parent.clone().into()));
-        window.realize();
-        window.add(&overlay);
-        window.show_all();
-        Some(container_xid)
+        match embed_in_composition(&window, parent_xid) {
+            Ok((xid, container)) => {
+                window.add(&overlay);
+                window.show_all();
+                composition_container = Some(container);
+                Some(xid)
+            }
+            Err(error) => {
+                // The container is created before GTK is touched, so a failure
+                // can still fall back to the proven transient overlay for this
+                // account instead of ending the process inside GTK.
+                warn!(%error, "window composition failed; using the transient overlay");
+                window.add(&overlay);
+                window.realize();
+                None
+            }
+        }
     } else {
         window.add(&overlay);
         window.realize();
@@ -1315,6 +1479,7 @@ fn create_entry(
         xid,
         parent_xid: None,
         composition_xid: embedded_xid,
+        composition_container,
         visible: show,
         scale,
         zoom,
@@ -1552,6 +1717,7 @@ fn connect_sound_sticker_script(
             sound_stickers::PageMessage::ConvertBegin {
                 id, visual_name, visual_mime, audio_name, audio_mime, seconds, pack, author,
             } => {
+                info!(account_id = %script_account, id = %id, "sound sticker conversion started");
                 jobs.borrow_mut().begin(sound_stickers::ConversionJobInput {
                     id,
                     visual_name,
@@ -1562,7 +1728,6 @@ fn connect_sound_sticker_script(
                     pack,
                     author,
                 });
-                info!(account_id = %script_account, id = %id, "sound sticker conversion started");
             }
             sound_stickers::PageMessage::ConvertChunk { id, field, data } => {
                 if jobs.borrow_mut().add_chunk(&id, &field, &data).is_none() {

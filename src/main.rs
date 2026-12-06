@@ -753,7 +753,7 @@ fn print_help() {
          \n\
          Other options:\n\
            --autostart             Start hidden when launched at login\n\
-           --smoke-test            Run the X11/WebKit overlay smoke test and exit\n\
+           --smoke-test            Run the X11/WebKit embedding smoke test and exit\n\
            -h, --help              Print this help\n\
            -V, --version           Print the version\n\
          \n\

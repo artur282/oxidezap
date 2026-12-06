@@ -555,29 +555,22 @@ The policy is applied inside OxideZap before the text is handed to `org.freedesk
 
 ## Architecture
 
-OxideZap runs a GPUI shell and a separate GTK/WebKit thread in one process. The GPUI window is the real application window: it owns the taskbar entry, the custom titlebar, and all native chrome. A borderless GTK `Toplevel` containing the `WebKitWebView` is positioned over the GPUI content area.
+OxideZap runs a GPUI shell and a separate GTK/WebKit thread in one process. The GPUI window is the real application window: it owns the taskbar entry, the custom titlebar, and all native chrome. Each account window creates a GPUI Fast **window-composition surface**, and the GTK `Toplevel` that contains the `WebKitWebView` is embedded in an X11 container parented to that surface.
 
 ```text
 GPUI window (taskbar entry)
 +-------------------------------------------------+
 | custom titlebar (GPUI)                          |
 +-------------------------------------------------+
-|                                                 |
-|   GTK transient overlay                         |
-|   WebKitGTK + https://web.whatsapp.com          |
-|                                                 |
+| GPUI Fast composition surface                   |
+|   X11 container -> GTK window -> WebKit         |
+|   https://web.whatsapp.com                      |
 +-------------------------------------------------+
-
-  WM_TRANSIENT_FOR = GPUI XID
-  skip_taskbar, skip_pager
-  geometry synchronized every 100 ms
 ```
 
 - **GPUI Fast 0.1.15** owns the native shell, retained-mode views, settings window, lock window, tray, notifications, global shortcut, and the main event loop.
 - **WebKitGTK** owns the WhatsApp Web page on a dedicated thread with its own GLib loop.
-- The GTK window is a **borderless transient** of the GPUI window (`WM_TRANSIENT_FOR`) with `skip_taskbar` and `skip_pager` set. It is positioned below the 42 px GPUI titlebar and resized to match the GPUI content area, with a 4 px inset so the GPUI edge-resize handles remain reachable.
-- The overlay geometry is synchronized **every 100 ms** by reading the GPUI window geometry over X11 and moving or resizing the GTK window when it drifts.
-- **Window composition is experimental.** The GPUI Fast composition path exists behind `OXIDEZAP_COMPOSITION=1`, but GTK's foreign-window embedding currently aborts on this stack; the transient overlay remains the default. See issue #38.
+- **Window composition is the default.** GTK embeds WebKit in an X11 container parented to the composition surface, so the surface bounds drive the layout with no titlebar arithmetic and no periodic geometry sync. The container is created on its own X connection, which must outlive the embedded GTK window. If the container or the GDK embedding fails for an account, that account falls back to a borderless transient overlay (`WM_TRANSIENT_FOR`) with `skip_taskbar`, `skip_pager`, a 4 px inset, and a 100 ms geometry sync. `OXIDEZAP_COMPOSITION=0` forces the overlay for debugging. See issue #38.
 - **Accounts are isolated** with separate `WebKitWebsiteDataManager` data and cache directories.
 - On a Wayland session the application runs through **XWayland**, because embedding a foreign GTK surface into a Wayland client is not portable. Native Wayland support is on the roadmap.
 

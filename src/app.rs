@@ -2679,6 +2679,9 @@ impl AppModel {
                     self.refresh_account_window(&account_id, cx);
                 }
             }
+            GtkEvent::CompositionUnavailable { account_id } => {
+                self.composition_xids.remove(&account_id);
+            }
             GtkEvent::SuspendRefused { account_id, reason } => {
                 warn!(
                     %account_id,
@@ -4772,9 +4775,12 @@ impl AppModel {
             u32::from(gpui_geometry.height).saturating_sub(titlebar as u32 + margin as u32);
         let composition = self.composition_xids.contains_key(&account_id);
         let ok = if composition {
+            // The container is a child of the composition surface, which GPUI
+            // already places below the titlebar, so its parent-relative origin
+            // is (0, 0).
             viewable
                 && i32::from(gtk_geometry.x) == 0
-                && i32::from(gtk_geometry.y) == titlebar
+                && i32::from(gtk_geometry.y) == 0
                 && u32::from(gtk_geometry.width) >= u32::from(gpui_geometry.width).saturating_sub(2)
                 && u32::from(gtk_geometry.height)
                     >= u32::from(gpui_geometry.height).saturating_sub(titlebar as u32 + 2)

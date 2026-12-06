@@ -51,7 +51,9 @@ impl AccountWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<u32> {
-        if std::env::var("OXIDEZAP_COMPOSITION").ok().as_deref() != Some("1") {
+        // Window composition is the default. `OXIDEZAP_COMPOSITION=0` forces
+        // the transient overlay, which is useful to debug the fallback path.
+        if std::env::var("OXIDEZAP_COMPOSITION").is_ok_and(|value| value == "0") {
             return None;
         }
         if let Some(xid) = self.composition_xid {
