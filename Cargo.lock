@@ -4194,6 +4194,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "sha2",
  "smol",
  "tempfile",
  "thiserror 2.0.21",

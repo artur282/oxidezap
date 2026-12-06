@@ -1,12 +1,15 @@
 use std::cmp::Ordering;
 use std::fmt;
 use std::fs;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tracing::debug;
+use sha2::{Digest, Sha256};
+use tracing::{debug, warn};
 
 /// The checker contacts GitHub at most once per day.
 pub const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
@@ -15,9 +18,17 @@ pub const LATEST_RELEASE_URL: &str =
 pub const USER_AGENT: &str = concat!("OxideZap/", env!("CARGO_PKG_VERSION"));
 
 const RELEASE_URL_PREFIX: &str = "https://github.com/artur282/oxidezap/releases/";
+const RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/artur282/oxidezap/releases/download/";
+const CHECKSUMS_ASSET: &str = "SHA256SUMS";
+/// Only x86_64 release assets are published.
+const UPDATE_ARCH: &str = "x86_64";
+const APPIMAGE_ASSET_SUFFIX: &str = "-x86_64.AppImage";
+const TARBALL_ASSET_SUFFIX: &str = "-x86_64-linux.tar.gz";
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_ASSET_BYTES: u64 = 512 * 1024 * 1024;
 const REQUEST_TIMEOUT_SECONDS: &str = "10";
 const CONNECT_TIMEOUT_SECONDS: &str = "5";
+const DOWNLOAD_TIMEOUT_SECONDS: &str = "600";
 
 /// A release returned by the GitHub API, or reconstructed from the cache.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +53,122 @@ pub struct UpdateState {
     pub skipped_version: Option<String>,
     pub last_checked: Option<u64>,
     pub development: bool,
+    /// Whether this installation can replace itself at all.
+    pub support: UpdateSupport,
+    /// Automatic install progress for the newest release.
+    pub install: InstallState,
+}
+
+/// Why automatic updates cannot run in this installation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UpdateSupport {
+    #[default]
+    Supported,
+    DevelopmentBuild,
+    Flatpak,
+    UnsupportedPlatform,
+}
+
+/// Outcome of the automatic install performed by the update worker.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum InstallState {
+    #[default]
+    Idle,
+    Installing {
+        version: String,
+    },
+    /// Written to disk; it starts on the next launch.
+    Installed {
+        version: String,
+    },
+    Failed {
+        version: String,
+        reason: InstallFailure,
+    },
+}
+
+/// Coarse failure reason; the About section turns it into a localized message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallFailure {
+    /// The release does not publish the asset this installation needs.
+    NoAsset,
+    Download,
+    Checksum,
+    Extract,
+    /// The folder that holds the executable is not writable.
+    WriteDenied,
+    Install,
+}
+
+/// How this copy of OxideZap was started, and therefore how it can replace
+/// itself. Collected once per worker run so the decision stays testable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallEnvironment {
+    /// `$APPIMAGE`: the file the running AppImage was started from.
+    pub appimage: Option<PathBuf>,
+    /// `$FLATPAK_ID`: set inside a Flatpak sandbox.
+    pub flatpak: bool,
+    /// `current_exe`, the file to replace for a binary installation.
+    pub executable: Option<PathBuf>,
+    /// `std::env::consts::ARCH`.
+    pub architecture: String,
+}
+
+impl InstallEnvironment {
+    pub fn detect() -> Self {
+        Self {
+            appimage: std::env::var_os("APPIMAGE").map(PathBuf::from),
+            flatpak: std::env::var_os("FLATPAK_ID").is_some(),
+            executable: std::env::current_exe().ok(),
+            architecture: std::env::consts::ARCH.to_string(),
+        }
+    }
+
+    /// Development builds never install releases, and Flatpak updates belong
+    /// to the bundle or remote that installed OxideZap.
+    pub fn support(&self, development: bool) -> UpdateSupport {
+        if development {
+            return UpdateSupport::DevelopmentBuild;
+        }
+        if self.flatpak {
+            return UpdateSupport::Flatpak;
+        }
+        if self.architecture != UPDATE_ARCH {
+            return UpdateSupport::UnsupportedPlatform;
+        }
+        if self.appimage.is_some() || self.executable.is_some() {
+            UpdateSupport::Supported
+        } else {
+            UpdateSupport::UnsupportedPlatform
+        }
+    }
+
+    /// The file an installed release replaces. An AppImage is replaced as a
+    /// whole; a binary installation replaces its own executable.
+    pub fn target(&self) -> Option<UpdateTarget> {
+        if let Some(path) = &self.appimage {
+            let path = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            return Some(UpdateTarget::AppImage { path });
+        }
+        self.executable
+            .clone()
+            .map(|path| UpdateTarget::Binary { path })
+    }
+}
+
+/// The file an automatic update replaces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateTarget {
+    AppImage { path: PathBuf },
+    Binary { path: PathBuf },
+}
+
+impl UpdateTarget {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::AppImage { path } | Self::Binary { path } => path,
+        }
+    }
 }
 
 /// Snapshot taken on the GPUI thread and handed to the update worker.
@@ -49,6 +176,7 @@ pub struct UpdateState {
 pub struct CheckConfig {
     pub current_version: String,
     pub automatic: bool,
+    pub auto_update: bool,
     pub skipped_version: Option<String>,
     pub cache_file: PathBuf,
 }
@@ -57,12 +185,14 @@ impl CheckConfig {
     pub fn new(
         current_version: impl Into<String>,
         automatic: bool,
+        auto_update: bool,
         skipped_version: Option<String>,
         cache_file: PathBuf,
     ) -> Self {
         Self {
             current_version: current_version.into(),
             automatic,
+            auto_update,
             skipped_version,
             cache_file,
         }
@@ -305,17 +435,33 @@ pub fn should_check(last_checked: Option<u64>, now: u64) -> bool {
 /// Builds the state shown in Settings from the cached check result.
 pub fn cached_state(config: &CheckConfig) -> UpdateState {
     let development = is_development_build(config);
-    build_state(config, &load_cache(&config.cache_file), development)
+    build_state(
+        config,
+        &load_cache(&config.cache_file),
+        development,
+        &InstallEnvironment::detect(),
+    )
 }
 
-/// Runs one throttled check. This performs network I/O and must run on a worker
-/// thread. Every failure is silent: the previous cached state is kept.
-pub fn run_check(config: &CheckConfig) -> UpdateState {
+/// Runs one throttled check and, when `auto_update` is on, installs the newest
+/// release. This performs network and disk I/O and must run on a worker thread.
+///
+/// `notify` receives the intermediate `Installing` state so the open Settings
+/// window can show progress; the final state is also returned.
+/// Check failures stay silent and keep the previous cached state. Install
+/// failures never touch the current executable.
+pub fn run_check(config: &CheckConfig, notify: impl Fn(UpdateState)) -> UpdateState {
     let development = is_development_build(config);
+    let environment = InstallEnvironment::detect();
     let mut cache = load_cache(&config.cache_file);
     let now = unix_now();
 
-    if !development && config.automatic && should_check(cache.last_checked, now) {
+    // Automatic installs need to learn about releases even when the passive
+    // check is disabled.
+    if !development
+        && (config.automatic || config.auto_update)
+        && should_check(cache.last_checked, now)
+    {
         if let Some(release) = fetch_latest_release() {
             cache.latest = Some(CachedRelease::from(&release));
         }
@@ -325,7 +471,46 @@ pub fn run_check(config: &CheckConfig) -> UpdateState {
         save_cache(&config.cache_file, &cache);
     }
 
-    build_state(config, &cache, development)
+    let mut state = build_state(config, &cache, development, &environment);
+
+    if config.auto_update
+        && state.support == UpdateSupport::Supported
+        && let (Some(info), Some(latest)) = (state.available.clone(), cache.latest.clone())
+    {
+        notify(UpdateState {
+            install: InstallState::Installing {
+                version: info.version.clone(),
+            },
+            ..state.clone()
+        });
+        let work_directory = config
+            .cache_file
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        match install_release(&latest.tag, &work_directory, &environment) {
+            Ok(()) => {
+                // Remember the pending version so a later check in the same
+                // session, or About after a relaunch, still reports it.
+                cache.pending = Some(info.version.clone());
+                save_cache(&config.cache_file, &cache);
+                state.install = InstallState::Installed {
+                    version: info.version,
+                };
+                state.available = None;
+            }
+            Err(reason) => {
+                warn!(?reason, version = %info.version, "the automatic update failed");
+                state.install = InstallState::Failed {
+                    version: info.version,
+                    reason,
+                };
+            }
+        }
+        notify(state.clone());
+    }
+
+    state
 }
 
 /// Re-applies the current skip preference to a state that arrived from a worker
@@ -342,21 +527,43 @@ pub fn apply_skipped(mut state: UpdateState, skipped: Option<&str>) -> UpdateSta
     state
 }
 
-fn build_state(config: &CheckConfig, cache: &UpdateCache, development: bool) -> UpdateState {
+fn build_state(
+    config: &CheckConfig,
+    cache: &UpdateCache,
+    development: bool,
+    environment: &InstallEnvironment,
+) -> UpdateState {
     let latest_version = cache
         .latest
         .as_ref()
         .and_then(|cached| Version::parse(&cached.tag))
         .map(|version| version.to_string());
-    let mut available = cache.latest.as_ref().and_then(|cached| {
-        check_for_update(
-            &config.current_version,
-            &Release {
-                tag: cached.tag.clone(),
-                url: cached.url.clone(),
-            },
-        )
-    });
+    // A pending version was written to disk by an earlier run and is already
+    // newer than the one running; there is nothing left to install unless a
+    // newer release has appeared since.
+    let pending = cache
+        .pending
+        .as_ref()
+        .filter(|version| version.as_str() != config.current_version)
+        .cloned();
+    let pending_is_newest = match (&pending, &latest_version) {
+        (Some(pending), Some(latest)) => latest == pending,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    let mut available = if pending_is_newest {
+        None
+    } else {
+        cache.latest.as_ref().and_then(|cached| {
+            check_for_update(
+                &config.current_version,
+                &Release {
+                    tag: cached.tag.clone(),
+                    url: cached.url.clone(),
+                },
+            )
+        })
+    };
     if development {
         available = None;
     }
@@ -374,6 +581,10 @@ fn build_state(config: &CheckConfig, cache: &UpdateCache, development: bool) -> 
         skipped_version: config.skipped_version.clone(),
         last_checked: cache.last_checked,
         development,
+        support: environment.support(development),
+        install: pending.map_or(InstallState::Idle, |version| InstallState::Installed {
+            version,
+        }),
     }
 }
 
@@ -383,6 +594,9 @@ struct UpdateCache {
     last_checked: Option<u64>,
     #[serde(default)]
     latest: Option<CachedRelease>,
+    /// Version that was installed to disk and has not started yet.
+    #[serde(default)]
+    pending: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -503,6 +717,291 @@ fn fetch_with_wget() -> Option<Vec<u8>> {
     Some(output.stdout)
 }
 
+/// Everything one automatic install needs. Asset names derive from the
+/// validated release tag instead of the API asset list, so a cached release can
+/// still be installed while the daily check is throttled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InstallPlan {
+    target: UpdateTarget,
+    asset_name: String,
+    asset_url: String,
+    checksums_url: String,
+}
+
+fn plan_install(
+    tag: &str,
+    environment: &InstallEnvironment,
+) -> Result<InstallPlan, InstallFailure> {
+    let tag = tag.trim();
+    if !valid_release_tag(tag) {
+        return Err(InstallFailure::NoAsset);
+    }
+    let target = environment.target().ok_or(InstallFailure::NoAsset)?;
+    let asset_name = match &target {
+        UpdateTarget::AppImage { .. } => format!("oxidezap-{tag}{APPIMAGE_ASSET_SUFFIX}"),
+        UpdateTarget::Binary { .. } => format!("oxidezap-{tag}{TARBALL_ASSET_SUFFIX}"),
+    };
+    Ok(InstallPlan {
+        asset_url: format!("{RELEASE_DOWNLOAD_PREFIX}{tag}/{asset_name}"),
+        checksums_url: format!("{RELEASE_DOWNLOAD_PREFIX}{tag}/{CHECKSUMS_ASSET}"),
+        target,
+        asset_name,
+    })
+}
+
+/// A release tag becomes a URL path segment and a file name, so it is limited
+/// to the characters a semver tag can contain. `Version::parse` additionally
+/// rejects everything that is not a strict `v?major.minor.patch` tag.
+fn valid_release_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '+')
+        })
+        && Version::parse(tag).is_some()
+}
+
+/// Downloads, verifies, and installs the release. Nothing on disk is touched
+/// before the checksum matches, and the old executable survives every failure.
+fn install_release(
+    tag: &str,
+    cache_directory: &Path,
+    environment: &InstallEnvironment,
+) -> Result<(), InstallFailure> {
+    let plan = plan_install(tag, environment)?;
+    let directory = plan.target.path().parent().ok_or(InstallFailure::Install)?;
+    if !directory_is_writable(directory) {
+        return Err(InstallFailure::WriteDenied);
+    }
+    let work = cache_directory.join("updates");
+    crate::paths::create_private_dir(&work).map_err(|_| InstallFailure::Download)?;
+    let result = run_install(&plan, &work);
+    // The archive and the index are large and single-use.
+    let _ = fs::remove_file(work.join(&plan.asset_name));
+    let _ = fs::remove_file(work.join(CHECKSUMS_ASSET));
+    result
+}
+
+fn run_install(plan: &InstallPlan, work: &Path) -> Result<(), InstallFailure> {
+    let checksums_path = work.join(CHECKSUMS_ASSET);
+    download(&plan.checksums_url, &checksums_path)?;
+    let data = fs::read(&checksums_path).map_err(|_| InstallFailure::Download)?;
+    if data.len() > MAX_RESPONSE_BYTES {
+        return Err(InstallFailure::NoAsset);
+    }
+    let checksums = parse_checksums(&data);
+    let expected =
+        expected_checksum(&checksums, &plan.asset_name).ok_or(InstallFailure::NoAsset)?;
+    let asset_path = work.join(&plan.asset_name);
+    download(&plan.asset_url, &asset_path)?;
+    let actual = file_sha256(&asset_path).ok_or(InstallFailure::Download)?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        warn!(
+            expected = %expected,
+            actual = %actual,
+            asset = %plan.asset_name,
+            "the update checksum did not match; the download was discarded"
+        );
+        return Err(InstallFailure::Checksum);
+    }
+    match &plan.target {
+        UpdateTarget::AppImage { path } => {
+            let bytes = fs::read(&asset_path).map_err(|_| InstallFailure::Download)?;
+            write_executable(path, &bytes)
+        }
+        UpdateTarget::Binary { path } => {
+            let stem = plan
+                .asset_name
+                .strip_suffix(TARBALL_ASSET_SUFFIX)
+                .ok_or(InstallFailure::NoAsset)?;
+            let bytes = extract_binary(&asset_path, stem)?;
+            write_executable(path, &bytes)
+        }
+    }
+}
+
+/// Parses the GNU `sha256sum` listing published with every release. Malformed
+/// lines are ignored; a missing entry aborts the install.
+pub fn parse_checksums(data: &[u8]) -> Vec<(String, String)> {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim_end_matches('\r');
+            let (hash, rest) = line.split_once(' ')?;
+            if hash.len() != 64 || !hash.chars().all(|character| character.is_ascii_hexdigit()) {
+                return None;
+            }
+            let name = rest.strip_prefix(' ').unwrap_or(rest);
+            let name = name.strip_prefix('*').unwrap_or(name).trim();
+            if name.is_empty() || name.contains('/') {
+                return None;
+            }
+            Some((hash.to_ascii_lowercase(), name.to_string()))
+        })
+        .collect()
+}
+
+fn expected_checksum<'a>(checksums: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    checksums
+        .iter()
+        .find(|(_, entry)| entry == name)
+        .map(|(hash, _)| hash.as_str())
+}
+
+fn file_sha256(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
+/// Extracts the binary to stdout with the exact member name, so no archive path
+/// is ever created on disk. The bytes must be an ELF executable.
+fn extract_binary(archive: &Path, stem: &str) -> Result<Vec<u8>, InstallFailure> {
+    let member = format!("{stem}/oxidezap");
+    let output = Command::new("tar")
+        .arg("-xzOf")
+        .arg(archive)
+        .arg(&member)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| InstallFailure::Extract)?;
+    if !output.status.success() {
+        return Err(InstallFailure::Extract);
+    }
+    let bytes = output.stdout;
+    if bytes.len() < 4 || !bytes.starts_with(&[0x7f, b'E', b'L', b'F']) {
+        return Err(InstallFailure::Extract);
+    }
+    Ok(bytes)
+}
+
+fn write_executable(destination: &Path, bytes: &[u8]) -> Result<(), InstallFailure> {
+    let directory = destination.parent().ok_or(InstallFailure::Install)?;
+    let temporary = directory.join(format!(".oxidezap-update-{}", std::process::id()));
+    let result = fs::write(&temporary, bytes)
+        .and_then(|()| fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755)))
+        .and_then(|()| fs::rename(&temporary, destination));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+        return Err(InstallFailure::Install);
+    }
+    Ok(())
+}
+
+fn directory_is_writable(directory: &Path) -> bool {
+    let probe = directory.join(format!(".oxidezap-write-test-{}", std::process::id()));
+    match fs::File::create(&probe) {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Downloads one release file over HTTPS with the desktop's `curl`, falling
+/// back to `wget`. Neither is allowed to redirect to plain HTTP.
+fn download(url: &str, destination: &Path) -> Result<(), InstallFailure> {
+    let directory = destination.parent().ok_or(InstallFailure::Download)?;
+    crate::paths::create_private_dir(directory).map_err(|_| InstallFailure::Download)?;
+    let mut partial = destination.as_os_str().to_owned();
+    partial.push(".part");
+    let partial = PathBuf::from(partial);
+    let _ = fs::remove_file(&partial);
+    if curl_to(url, &partial)
+        .or_else(|| wget_to(url, &partial))
+        .is_none()
+    {
+        let _ = fs::remove_file(&partial);
+        return Err(InstallFailure::Download);
+    }
+    let size = fs::metadata(&partial)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    if size == 0 || size > MAX_ASSET_BYTES {
+        let _ = fs::remove_file(&partial);
+        return Err(InstallFailure::Download);
+    }
+    fs::rename(&partial, destination).map_err(|_| InstallFailure::Download)
+}
+
+fn curl_to(url: &str, destination: &Path) -> Option<()> {
+    let output = Command::new("curl")
+        .args([
+            "--silent",
+            "--fail",
+            "--location",
+            "--max-time",
+            DOWNLOAD_TIMEOUT_SECONDS,
+            "--connect-timeout",
+            CONNECT_TIMEOUT_SECONDS,
+            "--proto",
+            "=https",
+            "--user-agent",
+            USER_AGENT,
+            "--max-filesize",
+        ])
+        .arg(MAX_ASSET_BYTES.to_string())
+        .arg("--output")
+        .arg(destination)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        debug!(
+            status = ?output.status.code(),
+            "the update download failed"
+        );
+        return None;
+    }
+    Some(())
+}
+
+fn wget_to(url: &str, destination: &Path) -> Option<()> {
+    let output = Command::new("wget")
+        .args([
+            "--quiet",
+            "--output-document",
+            "--timeout=30",
+            "--tries=2",
+            "--user-agent",
+            USER_AGENT,
+        ])
+        .arg(destination)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        debug!(
+            status = ?output.status.code(),
+            "the update download failed"
+        );
+        return None;
+    }
+    Some(())
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -528,7 +1027,24 @@ mod tests {
         skipped: Option<&str>,
         cache_file: PathBuf,
     ) -> CheckConfig {
-        CheckConfig::new(current, automatic, skipped.map(str::to_string), cache_file)
+        CheckConfig::new(
+            current,
+            automatic,
+            false,
+            skipped.map(str::to_string),
+            cache_file,
+        )
+    }
+
+    /// A controlled installation probe: a binary inside a home directory, no
+    /// AppImage, no Flatpak, x86_64.
+    fn environment() -> InstallEnvironment {
+        InstallEnvironment {
+            appimage: None,
+            flatpak: false,
+            executable: Some(PathBuf::from("/home/test/.local/bin/oxidezap")),
+            architecture: "x86_64".to_string(),
+        }
     }
 
     #[test]
@@ -650,6 +1166,7 @@ mod tests {
                 tag: "v0.2.0".into(),
                 url: "https://example.test".into(),
             }),
+            pending: None,
         };
         save_cache(&path, &cache);
         assert_eq!(load_cache(&path), cache);
@@ -666,8 +1183,14 @@ mod tests {
                 tag: "v0.2.0".into(),
                 url: "https://example.test".into(),
             }),
+            pending: None,
         };
-        let state = build_state(&config("0.1.0", true, None, PathBuf::new()), &cache, false);
+        let state = build_state(
+            &config("0.1.0", true, None, PathBuf::new()),
+            &cache,
+            false,
+            &environment(),
+        );
         assert_eq!(state.available.expect("update").version, "0.2.0");
         assert_eq!(state.latest_version.as_deref(), Some("0.2.0"));
         assert_eq!(state.last_checked, Some(NOW));
@@ -681,11 +1204,13 @@ mod tests {
                 tag: "v0.2.0".into(),
                 url: "https://example.test".into(),
             }),
+            pending: None,
         };
         let state = build_state(
             &config("0.1.0", true, Some("0.2.0"), PathBuf::new()),
             &cache,
             false,
+            &environment(),
         );
         assert!(state.available.is_none());
         assert_eq!(state.skipped_version.as_deref(), Some("0.2.0"));
@@ -699,11 +1224,13 @@ mod tests {
                 tag: "v0.3.0".into(),
                 url: "https://example.test".into(),
             }),
+            pending: None,
         };
         let state = build_state(
             &config("0.1.0", true, Some("0.2.0"), PathBuf::new()),
             &cache,
             false,
+            &environment(),
         );
         assert_eq!(state.available.expect("update").version, "0.3.0");
     }
@@ -716,8 +1243,14 @@ mod tests {
                 tag: "v0.2.0".into(),
                 url: "https://example.test".into(),
             }),
+            pending: None,
         };
-        let state = build_state(&config("0.1.0", true, None, PathBuf::new()), &cache, true);
+        let state = build_state(
+            &config("0.1.0", true, None, PathBuf::new()),
+            &cache,
+            true,
+            &environment(),
+        );
         assert!(state.development);
         assert!(state.available.is_none());
     }
@@ -734,9 +1267,228 @@ mod tests {
             skipped_version: None,
             last_checked: Some(NOW),
             development: false,
+            support: UpdateSupport::Supported,
+            install: InstallState::Idle,
         };
         let state = apply_skipped(state, Some("0.2.0"));
         assert!(state.available.is_none());
         assert_eq!(state.skipped_version.as_deref(), Some("0.2.0"));
+    }
+
+    #[test]
+    fn installation_support_is_detected() {
+        assert_eq!(environment().support(false), UpdateSupport::Supported);
+        assert_eq!(environment().support(true), UpdateSupport::DevelopmentBuild);
+
+        let flatpak = InstallEnvironment {
+            flatpak: true,
+            ..environment()
+        };
+        assert_eq!(flatpak.support(false), UpdateSupport::Flatpak);
+
+        let other_arch = InstallEnvironment {
+            architecture: "aarch64".to_string(),
+            ..environment()
+        };
+        assert_eq!(
+            other_arch.support(false),
+            UpdateSupport::UnsupportedPlatform
+        );
+
+        let appimage = InstallEnvironment {
+            appimage: Some(PathBuf::from("/home/test/OxideZap.AppImage")),
+            executable: None,
+            ..environment()
+        };
+        assert_eq!(appimage.support(false), UpdateSupport::Supported);
+        assert!(matches!(
+            appimage.target(),
+            Some(UpdateTarget::AppImage { .. })
+        ));
+        assert!(matches!(
+            environment().target(),
+            Some(UpdateTarget::Binary { .. })
+        ));
+    }
+
+    #[test]
+    fn release_assets_follow_the_validated_tag() {
+        let appimage = InstallEnvironment {
+            appimage: Some(PathBuf::from("/home/test/OxideZap.AppImage")),
+            ..environment()
+        };
+        let plan = plan_install("v0.2.0", &appimage).expect("a plan");
+        assert_eq!(plan.asset_name, "oxidezap-v0.2.0-x86_64.AppImage");
+        assert_eq!(
+            plan.asset_url,
+            "https://github.com/artur282/oxidezap/releases/download/v0.2.0/oxidezap-v0.2.0-x86_64.AppImage"
+        );
+        assert_eq!(
+            plan.checksums_url,
+            "https://github.com/artur282/oxidezap/releases/download/v0.2.0/SHA256SUMS"
+        );
+        assert!(matches!(plan.target, UpdateTarget::AppImage { .. }));
+
+        let binary = plan_install("v0.2.0", &environment()).expect("a plan");
+        assert_eq!(binary.asset_name, "oxidezap-v0.2.0-x86_64-linux.tar.gz");
+        assert_eq!(
+            binary.asset_url,
+            "https://github.com/artur282/oxidezap/releases/download/v0.2.0/oxidezap-v0.2.0-x86_64-linux.tar.gz"
+        );
+        assert!(matches!(binary.target, UpdateTarget::Binary { .. }));
+    }
+
+    #[test]
+    fn unsafe_tags_never_become_a_plan() {
+        for tag in [
+            "../v0.2.0",
+            "v0.2.0/../../evil",
+            "latest",
+            "",
+            "v0.2.0?download=1",
+            "v.2.0",
+        ] {
+            assert_eq!(
+                plan_install(tag, &environment()),
+                Err(InstallFailure::NoAsset),
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn checksums_parse_and_require_the_exact_asset() {
+        let hash = "a".repeat(64);
+        let other = "b".repeat(64);
+        let data = format!(
+            "{hash}  oxidezap-v0.2.0-x86_64-linux.tar.gz\n{other} *SHA256SUMS\nnot a line\n{hash}\n"
+        );
+        let entries = parse_checksums(data.as_bytes());
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            expected_checksum(&entries, "oxidezap-v0.2.0-x86_64-linux.tar.gz"),
+            Some(hash.as_str())
+        );
+        assert_eq!(
+            expected_checksum(&entries, "SHA256SUMS"),
+            Some(other.as_str())
+        );
+        assert!(expected_checksum(&entries, "oxidezap-v0.2.1-x86_64-linux.tar.gz").is_none());
+        assert!(parse_checksums(b"\xff\xfe").is_empty());
+    }
+
+    #[test]
+    fn a_pending_install_is_reported_and_hides_the_release() {
+        let cache = UpdateCache {
+            last_checked: Some(NOW),
+            latest: Some(CachedRelease {
+                tag: "v0.2.0".into(),
+                url: "https://example.test".into(),
+            }),
+            pending: Some("0.2.0".into()),
+        };
+        let state = build_state(
+            &config("0.1.0", true, None, PathBuf::new()),
+            &cache,
+            false,
+            &environment(),
+        );
+        assert!(state.available.is_none());
+        assert_eq!(
+            state.install,
+            InstallState::Installed {
+                version: "0.2.0".into()
+            }
+        );
+
+        // Once the pending version is the running one, nothing is left to do.
+        let state = build_state(
+            &config("0.2.0", true, None, PathBuf::new()),
+            &cache,
+            false,
+            &environment(),
+        );
+        assert_eq!(state.install, InstallState::Idle);
+    }
+
+    #[test]
+    fn a_newer_release_is_offered_over_a_pending_one() {
+        let cache = UpdateCache {
+            last_checked: Some(NOW),
+            latest: Some(CachedRelease {
+                tag: "v0.3.0".into(),
+                url: "https://example.test".into(),
+            }),
+            pending: Some("0.2.0".into()),
+        };
+        let state = build_state(
+            &config("0.1.0", true, None, PathBuf::new()),
+            &cache,
+            false,
+            &environment(),
+        );
+        assert_eq!(state.available.expect("update").version, "0.3.0");
+        assert_eq!(
+            state.install,
+            InstallState::Installed {
+                version: "0.2.0".into()
+            }
+        );
+    }
+
+    #[test]
+    fn sha256_of_a_known_payload_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("payload");
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(
+            file_sha256(&path).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn the_binary_is_replaced_with_the_new_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("oxidezap");
+        std::fs::write(&target, b"old").unwrap();
+
+        write_executable(&target, b"\x7fELFnew").unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"\x7fELFnew");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1, "no temporary file is left behind");
+    }
+
+    #[test]
+    fn the_binary_is_extracted_from_the_named_tarball_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let stem = "oxidezap-v0.2.0-x86_64-linux";
+        let root = dir.path().join(stem);
+        std::fs::create_dir_all(&root).unwrap();
+        let payload = b"\x7fELFseven";
+        std::fs::write(root.join("oxidezap"), payload).unwrap();
+        std::fs::write(root.join("install.sh"), b"#!/bin/sh\n").unwrap();
+        let archive = dir.path().join(format!("{stem}.tar.gz"));
+        let status = Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(dir.path())
+            .arg(stem)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        assert_eq!(extract_binary(&archive, stem).unwrap(), payload);
+        assert_eq!(
+            extract_binary(&archive, "oxidezap-v0.2.1-x86_64-linux").unwrap_err(),
+            InstallFailure::Extract
+        );
     }
 }

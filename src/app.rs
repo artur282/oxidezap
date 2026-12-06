@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -55,7 +55,7 @@ use crate::ui::downloads_window::DownloadsWindow;
 use crate::ui::lock_window::LockWindow;
 use crate::ui::onboarding_window::OnboardingWindow;
 use crate::ui::settings_window::SettingsWindow;
-use crate::updates::{self, UpdateState};
+use crate::updates::{self, InstallEnvironment, InstallState, UpdateState};
 use crate::webview::{
     ConnectionState as BrowserConnectionState, GtkCommand, GtkEvent, GtkHandle, LoadState,
     OVERLAY_MARGIN, TITLEBAR_HEIGHT, WHATSAPP_URL,
@@ -1168,6 +1168,9 @@ pub struct AppModel {
     update_tx: Sender<UpdateState>,
     update_rx: Receiver<UpdateState>,
     update_check_running: bool,
+    /// Held after a restart request so the replacement process waits for this
+    /// one to exit before it touches the single-instance lock.
+    restart_guard: Option<std::os::unix::net::UnixStream>,
     last_idle_check: Instant,
     last_scale_check: Instant,
     last_dnd_check: Instant,
@@ -1217,6 +1220,7 @@ impl AppModel {
         let update_config = updates::CheckConfig::new(
             env!("CARGO_PKG_VERSION"),
             settings.automatic_update_checks,
+            settings.auto_update,
             settings.skipped_update_version.clone(),
             paths.update_cache_file(),
         );
@@ -1289,6 +1293,7 @@ impl AppModel {
             update_tx,
             update_rx,
             update_check_running: false,
+            restart_guard: None,
             last_idle_check: Instant::now(),
             last_scale_check: Instant::now(),
             last_dnd_check: Instant::now(),
@@ -1426,21 +1431,29 @@ impl AppModel {
     /// Starts one throttled GitHub release check on a worker thread. The GPUI
     /// thread only receives the result through a channel in `poll`.
     fn start_update_check(&mut self) {
-        if self.update_check_running || !self.settings.automatic_update_checks {
+        // An automatic install needs to learn about releases, so it also runs
+        // when the passive check is disabled.
+        if self.update_check_running
+            || !(self.settings.automatic_update_checks || self.settings.auto_update)
+        {
             return;
         }
         let config = updates::CheckConfig::new(
             env!("CARGO_PKG_VERSION"),
             self.settings.automatic_update_checks,
+            self.settings.auto_update,
             self.settings.skipped_update_version.clone(),
             self.paths.update_cache_file(),
         );
         self.update_check_running = true;
         let tx = self.update_tx.clone();
+        let notify = tx.clone();
         let spawned = std::thread::Builder::new()
             .name("oxidezap-updates".to_string())
             .spawn(move || {
-                let state = updates::run_check(&config);
+                let state = updates::run_check(&config, |state| {
+                    let _ = notify.send(state);
+                });
                 let _ = tx.send(state);
             });
         if let Err(error) = spawned {
@@ -1611,7 +1624,11 @@ impl AppModel {
 
     fn poll(&mut self, cx: &mut Context<Self>) {
         while let Ok(state) = self.update_rx.try_recv() {
-            self.update_check_running = false;
+            // The worker reports progress while it downloads; only the final
+            // state ends the run.
+            if !matches!(state.install, InstallState::Installing { .. }) {
+                self.update_check_running = false;
+            }
             self.update_state =
                 updates::apply_skipped(state, self.settings.skipped_update_version.as_deref());
             cx.refresh_windows();
@@ -4355,6 +4372,44 @@ impl AppModel {
         }
     }
 
+    /// Enables or disables automatic installs. Turning it on starts a check
+    /// immediately so a known release is installed without waiting a day.
+    pub fn set_auto_update(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.update_settings(cx, |settings| {
+            settings.auto_update = enabled;
+        });
+        if enabled {
+            self.start_update_check();
+        }
+    }
+
+    /// Retries a failed automatic install without waiting for the next check.
+    pub fn retry_update_install(&mut self) {
+        if self.update_check_running {
+            return;
+        }
+        self.start_update_check();
+    }
+
+    /// Replaces the running process with the release that was installed on
+    /// disk. Quitting saves the settings and closes the webviews first.
+    pub fn restart_for_update(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.update_state.install, InstallState::Installed { .. }) {
+            return;
+        }
+        let Some(target) = InstallEnvironment::detect().target() else {
+            warn!("the installed update has no launchable target");
+            return;
+        };
+        match relaunch_after_exit(target.path()) {
+            Ok(guard) => {
+                self.restart_guard = Some(guard);
+                self.quit(cx);
+            }
+            Err(error) => warn!(%error, "could not restart OxideZap"),
+        }
+    }
+
     pub fn skip_update(&mut self, cx: &mut Context<Self>) {
         let Some(version) = self
             .update_state
@@ -5400,6 +5455,26 @@ pub fn account_list_text(settings: &Settings) -> String {
         ));
     }
     output
+}
+
+/// Starts `path` once this process exits. The child inherits the read end of a
+/// pipe, and the caller keeps the write end open until the process ends, so the
+/// replacement never races the single-instance lock owned by the old process.
+fn relaunch_after_exit(path: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+
+    let (reader, writer) = UnixStream::pair()?;
+    let reader = std::os::fd::OwnedFd::from(reader);
+    std::process::Command::new("sh")
+        .arg("-c")
+        .arg("cat >/dev/null; exec \"$0\"")
+        .arg(path)
+        .stdin(Stdio::from(reader))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(writer)
 }
 
 fn single_line(value: &str) -> String {
