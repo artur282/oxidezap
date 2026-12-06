@@ -181,11 +181,7 @@ fn display_monitor_areas(cx: &App) -> Vec<MonitorArea> {
 /// on X11. Clamping a restored window into the virtual rectangle can still
 /// leave its titlebar above the only screen.
 fn choose_monitor_areas(randr: Vec<MonitorArea>, displays: Vec<MonitorArea>) -> Vec<MonitorArea> {
-    if randr.is_empty() {
-        displays
-    } else {
-        randr
-    }
+    if randr.is_empty() { displays } else { randr }
 }
 
 fn monitor_areas(randr: Vec<MonitorArea>, cx: &App) -> Vec<MonitorArea> {
@@ -4932,11 +4928,7 @@ fn open_command_palette_deferred(
             }
             // The palette is override-redirect, so the window manager never
             // focuses it. Give it the X input focus directly.
-            match model
-                .read(cx)
-                .x11
-                .find_window_by_class("oxidezap-palette")
-            {
+            match model.read(cx).x11.find_window_by_class("oxidezap-palette") {
                 Ok(Some(xid)) => {
                     let x11 = &model.read(cx).x11;
                     if let Err(error) = x11.focus_window(xid) {

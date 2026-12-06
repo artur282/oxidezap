@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{anyhow, Context, Result};
-use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
-use glib::translate::{from_glib_full, ToGlibPtr};
+use anyhow::{Context, Result, anyhow};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
+use glib::translate::{ToGlibPtr, from_glib_full};
 use gtk::prelude::*;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -27,14 +27,14 @@ use x11rb::protocol::xproto::{
 };
 
 use crate::app::downloads::{
-    discard_empty_reservation, sanitize_filename, DownloadLayout, DOWNLOAD_PROGRESS_INTERVAL,
+    DOWNLOAD_PROGRESS_INTERVAL, DownloadLayout, discard_empty_reservation, sanitize_filename,
 };
 use crate::links::{self, LinkAction};
 use crate::paths::Paths;
 use crate::settings::performance::PerformanceCadence;
 use crate::settings::storage::{self, StorageOperation};
 use crate::settings::{
-    validate_custom_css, AppearanceSettings, ProxyMode, ProxySettings, WritingSettings,
+    AppearanceSettings, ProxyMode, ProxySettings, WritingSettings, validate_custom_css,
 };
 use crate::sound_stickers::{self, MESSAGE_HANDLER};
 use crate::unread::parse_unread;
