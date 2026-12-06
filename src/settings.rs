@@ -2543,6 +2543,10 @@ pub struct Settings {
     pub start_at_login: bool,
     pub automatic_update_checks: bool,
     pub skipped_update_version: Option<String>,
+    /// Downloads and installs a new release in the background when one is
+    /// published. Off by default. The new version starts on the next launch;
+    /// Settings > About offers a restart button in the meantime.
+    pub auto_update: bool,
     /// RFC 3339 UTC timestamp of the last successful storage cleanup, shown in
     /// Settings > Storage. `None` means the user has never cleaned anything.
     pub last_storage_cleanup: Option<String>,
@@ -2602,6 +2606,7 @@ impl Default for Settings {
             start_at_login: false,
             automatic_update_checks: true,
             skipped_update_version: None,
+            auto_update: false,
             last_storage_cleanup: None,
             downloads_directory: None,
             downloads_account_folders: true,
@@ -4231,6 +4236,28 @@ mod tests {
         let settings = Settings::default();
         assert!(settings.automatic_update_checks);
         assert!(settings.skipped_update_version.is_none());
+    }
+
+    #[test]
+    fn automatic_updates_are_off_by_default_and_round_trip() {
+        let settings = Settings::default();
+        assert!(!settings.auto_update);
+        assert!(settings.automatic_update_checks);
+
+        let legacy: Settings = serde_json::from_slice(
+            br#"{"version":1,"accounts":[{"id":"a","name":"A"}],"active_account":"a"}"#,
+        )
+        .unwrap();
+        assert!(!legacy.auto_update);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default();
+        settings.ensure_first_account();
+        settings.auto_update = true;
+        settings.save(&path).unwrap();
+
+        assert!(Settings::load(&path).unwrap().auto_update);
     }
 
     #[test]
