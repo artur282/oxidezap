@@ -30,6 +30,13 @@
     <binary>oxidezap</binary>
   </provides>
   <releases>
+    <release version="0.1.6" date="2026-12-06">
+      <description>
+        <p>The installer now forces gtk-update-icon-cache to rewrite the icon
+        cache, so the desktop shows the OxideZap icon instead of a generic
+        placeholder after install.</p>
+      </description>
+    </release>
     <release version="0.1.5" date="2026-11-28">
       <description>
         <p>Sound stickers now accept MP4, GIF and common image formats with optional
