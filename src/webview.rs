@@ -1228,6 +1228,19 @@ fn wrap_composition_window(display: &gdkx11::X11Display, xid: u32) -> Result<gtk
     Ok(unsafe { from_glib_full(pointer) })
 }
 
+/// Converts a device-pixel composition size into the logical pixels GTK uses,
+/// guarding against a zero or non-finite scale factor.
+fn logical_size(width: i32, height: i32, scale: f32) -> (i32, i32) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let width = (width as f32 / scale).round().max(1.0) as i32;
+    let height = (height as f32 / scale).round().max(1.0) as i32;
+    (width, height)
+}
+
 /// Applies a composition content size to an embedded entry. GTK reallocates the
 /// embedded WebView from its own size request, while GDK updates the foreign
 /// window's tracked geometry on `move_resize` because the container is
@@ -1237,17 +1250,21 @@ fn apply_embedded_bounds(entry: &WebEntry, width: i32, height: i32) {
     let Some(container) = &entry.composition_container else {
         return;
     };
-    let width = width.max(1);
-    let height = height.max(1);
-    entry.window.resize(width, height);
+    // The composition surface reports device pixels. GTK and GDK size widgets
+    // in logical pixels, and GDK scales the foreign window itself, so the
+    // logical size is what the embedded WebView must be allocated with.
+    let (logical_width, logical_height) = logical_size(width, height, entry.scale);
+    entry.window.resize(logical_width, logical_height);
     if let Some(gdk_window) = entry.window.window() {
-        gdk_window.move_resize(0, 0, width, height);
+        gdk_window.move_resize(0, 0, logical_width, logical_height);
     }
     // A foreign toplevel never receives the ConfigureNotify GTK uses to
     // reallocate its children, so the allocation is applied directly.
     entry
         .window
-        .size_allocate(&gtk::Allocation::new(0, 0, width, height));
+        .size_allocate(&gtk::Allocation::new(0, 0, logical_width, logical_height));
+    let width = width.max(1);
+    let height = height.max(1);
     match container.connection.configure_window(
         container.xid,
         &ConfigureWindowAux::new()
@@ -4530,6 +4547,16 @@ fn mime_for_path(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composition_bounds_convert_device_pixels_to_logical_pixels() {
+        assert_eq!(logical_size(1400, 900, 1.0), (1400, 900));
+        assert_eq!(logical_size(2800, 1800, 2.0), (1400, 900));
+        assert_eq!(logical_size(1920, 1080, 1.5), (1280, 720));
+        // A broken scale factor never collapses the embedded view.
+        assert_eq!(logical_size(800, 600, 0.0), (800, 600));
+        assert_eq!(logical_size(800, 600, f32::NAN), (800, 600));
+    }
 
     #[test]
     fn window_manager_close_request_is_reported_to_the_app() {
