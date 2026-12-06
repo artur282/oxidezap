@@ -31,7 +31,7 @@ use crate::ui::components::{
     register_field_tab_stop, section_header, sidebar_item, toggle_row,
 };
 use crate::ui::text_input::TextField;
-use crate::updates::UpdateState;
+use crate::updates::{InstallFailure, InstallState, UpdateState, UpdateSupport};
 
 use gtk::prelude::{FileChooserExt, NativeDialogExt};
 
@@ -4168,10 +4168,16 @@ impl SettingsWindow {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let checking = settings.automatic_update_checks || settings.auto_update;
+        // An install in progress or on disk already explains itself; never
+        // claim to be on the latest release while one is pending.
+        let update_busy = !matches!(update.install, InstallState::Idle);
         let status = if update.development {
             Some(t!("Development builds do not check for updates.").to_string())
-        } else if !settings.automatic_update_checks {
+        } else if !checking {
             Some(t!("Automatic update checks are off.").to_string())
+        } else if update_busy {
+            None
         } else if update.available.is_none() {
             match update.skipped_version.as_ref() {
                 Some(skipped) if update.latest_version.as_deref() == Some(skipped.as_str()) => {
@@ -4190,6 +4196,99 @@ impl SettingsWindow {
         let diagnostics_running = self.diagnostics_running;
         let diagnostics_feedback = self.diagnostics_feedback.clone();
         let diagnostics_preview = self.diagnostics_preview.clone();
+        let install_card = match &update.install {
+            InstallState::Idle => None,
+            InstallState::Installing { version } => Some(
+                card(theme)
+                    .child(
+                        div()
+                            .text_size(theme.font_px(14.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .child(tr!("Installing update {version}…", version = version)),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.font_px(12.))
+                            .text_color(theme.text_muted)
+                            .child(t!(
+                                "OxideZap downloads the release and checks its SHA-256 checksum before replacing the executable."
+                            )),
+                    )
+                    .into_any_element(),
+            ),
+            InstallState::Installed { version } => Some(
+                card(theme)
+                    .border_color(theme.accent)
+                    .child(
+                        div()
+                            .text_size(theme.font_px(14.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .child(tr!(
+                                "Version {version} is installed. Restart OxideZap to use it.",
+                                version = version
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.font_px(12.))
+                            .text_color(theme.text_muted)
+                            .child(t!(
+                                "The new version starts the next time OxideZap opens. Restarting now saves your settings and reopens your accounts."
+                            )),
+                    )
+                    .child(
+                        div().flex().gap(px(8.)).child(button(
+                            "update-restart",
+                            t!("Restart now"),
+                            theme,
+                            true,
+                            cx.listener(|this, _event, _window, cx| {
+                                this.model.update(cx, |model, cx| model.restart_for_update(cx));
+                            }),
+                        )),
+                    )
+                    .into_any_element(),
+            ),
+            InstallState::Failed { version, reason } => Some(
+                card(theme)
+                    .child(
+                        div()
+                            .text_size(theme.font_px(14.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .child(t!("The update could not be installed.")),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.font_px(12.))
+                            .text_color(theme.text_muted)
+                            .child(install_failure_message(*reason)),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.font_px(11.))
+                            .text_color(theme.text_faint)
+                            .child(tr!(
+                                "Version {version} was not installed. The executable was not changed.",
+                                version = version
+                            )),
+                    )
+                    .child(
+                        div().flex().gap(px(8.)).child(button(
+                            "update-retry",
+                            t!("Retry install"),
+                            theme,
+                            false,
+                            cx.listener(|this, _event, _window, cx| {
+                                this.model.update(cx, |model, _cx| model.retry_update_install());
+                            }),
+                        )),
+                    )
+                    .into_any_element(),
+            ),
+        };
 
         div()
             .flex()
@@ -4359,6 +4458,7 @@ impl SettingsWindow {
                         )
                     }),
             )
+            .when_some(install_card, |style, install| style.child(install))
             .when_some(update.available.clone(), |style, info| {
                 style.child(
                     card(theme)
@@ -4377,7 +4477,7 @@ impl SettingsWindow {
                             div()
                                 .text_size(theme.font_px(12.))
                                 .text_color(theme.text_muted)
-                                .child(t!("A newer release is published on GitHub. OxideZap does not download or install it automatically.")),
+                                .child(t!("A newer release is published on GitHub.")),
                         )
                         .child(
                             div()
@@ -4419,6 +4519,40 @@ impl SettingsWindow {
                             });
                         }),
                     ))
+                    .when(update.support == UpdateSupport::Supported, |style| {
+                        style.child(toggle_row(
+                            "automatic-updates",
+                            t!("Update automatically"),
+                            t!("Download new releases in the background, verify their SHA-256 checksum, and install them. The new version starts the next time OxideZap opens; restart from this page when you are ready."),
+                            settings.auto_update,
+                            theme,
+                            cx.listener(|this, _event, _window, cx| {
+                                this.model.update(cx, |model, cx| {
+                                    let enabled = !model.settings.auto_update;
+                                    model.set_auto_update(enabled, cx);
+                                });
+                            }),
+                        ))
+                    })
+                    .when(update.support == UpdateSupport::Flatpak, |style| {
+                        style.child(
+                            div()
+                                .text_size(theme.font_px(11.))
+                                .text_color(theme.text_faint)
+                                .child(t!("Flatpak updates come from the bundle or remote that installed OxideZap.")),
+                        )
+                    })
+                    .when(
+                        update.support == UpdateSupport::UnsupportedPlatform,
+                        |style| {
+                            style.child(
+                                div()
+                                    .text_size(theme.font_px(11.))
+                                    .text_color(theme.text_faint)
+                                    .child(t!("Automatic updates are not available in this installation.")),
+                            )
+                        },
+                    )
                     .when_some(status, |style, status| {
                         style.child(
                             div()
@@ -4451,6 +4585,26 @@ impl SettingsWindow {
                     ),
             )
             .into_any_element()
+    }
+}
+
+/// Localized explanation for a failed automatic install.
+fn install_failure_message(reason: InstallFailure) -> &'static str {
+    match reason {
+        InstallFailure::NoAsset => {
+            t!("The release does not include the file this installation needs.")
+        }
+        InstallFailure::Download => {
+            t!("The download failed. Check the network connection and try again.")
+        }
+        InstallFailure::Checksum => {
+            t!("The checksum did not match, so the download was discarded.")
+        }
+        InstallFailure::Extract => t!("The downloaded archive could not be read."),
+        InstallFailure::WriteDenied => {
+            t!("OxideZap cannot write to the folder that holds its executable.")
+        }
+        InstallFailure::Install => t!("The executable could not be replaced."),
     }
 }
 

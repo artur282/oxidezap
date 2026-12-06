@@ -261,8 +261,8 @@ const SPANISH_KEYS: &[(&str, &str)] = &[
         "Una carcasa nativa de Linux alrededor de la experiencia oficial de WhatsApp Web.",
     ),
     (
-        "A newer release is published on GitHub. OxideZap does not download or install it automatically.",
-        "Hay una versión más reciente publicada en GitHub. OxideZap no la descarga ni la instala automáticamente.",
+        "A newer release is published on GitHub.",
+        "Hay una versión más reciente publicada en GitHub.",
     ),
     (
         "A second global shortcut for instant privacy. A second press restores the windows that were visible.",
@@ -1910,6 +1910,69 @@ const SPANISH_KEYS: &[(&str, &str)] = &[
         "While the app is locked, notifications use the Hidden level regardless of the selection above.",
         "Mientras la aplicación está bloqueada, las notificaciones usan el nivel Oculto independientemente de la selección anterior.",
     ),
+    (
+        "Automatic updates are not available in this installation.",
+        "Las actualizaciones automáticas no están disponibles en esta instalación.",
+    ),
+    (
+        "Download new releases in the background, verify their SHA-256 checksum, and install them. The new version starts the next time OxideZap opens; restart from this page when you are ready.",
+        "Descarga las versiones nuevas en segundo plano, verifica su checksum SHA-256 y las instala. La versión nueva se inicia la próxima vez que abras OxideZap; reinicia desde esta página cuando quieras.",
+    ),
+    (
+        "Flatpak updates come from the bundle or remote that installed OxideZap.",
+        "Las actualizaciones de Flatpak provienen del bundle o del remoto que instaló OxideZap.",
+    ),
+    (
+        "Installing update {version}…",
+        "Instalando la actualización {version}…",
+    ),
+    (
+        "OxideZap cannot write to the folder that holds its executable.",
+        "OxideZap no puede escribir en la carpeta que contiene su ejecutable.",
+    ),
+    (
+        "OxideZap downloads the release and checks its SHA-256 checksum before replacing the executable.",
+        "OxideZap descarga la versión y comprueba su checksum SHA-256 antes de reemplazar el ejecutable.",
+    ),
+    ("Restart now", "Reiniciar ahora"),
+    ("Retry install", "Reintentar instalación"),
+    (
+        "The checksum did not match, so the download was discarded.",
+        "El checksum no coincidió, así que la descarga se descartó.",
+    ),
+    (
+        "The download failed. Check the network connection and try again.",
+        "La descarga falló. Revisa la conexión de red y vuelve a intentarlo.",
+    ),
+    (
+        "The downloaded archive could not be read.",
+        "No se pudo leer el archivo descargado.",
+    ),
+    (
+        "The executable could not be replaced.",
+        "No se pudo reemplazar el ejecutable.",
+    ),
+    (
+        "The new version starts the next time OxideZap opens. Restarting now saves your settings and reopens your accounts.",
+        "La versión nueva se inicia la próxima vez que abras OxideZap. Reiniciar ahora guarda tu configuración y vuelve a abrir tus cuentas.",
+    ),
+    (
+        "The release does not include the file this installation needs.",
+        "La versión no incluye el archivo que necesita esta instalación.",
+    ),
+    (
+        "The update could not be installed.",
+        "No se pudo instalar la actualización.",
+    ),
+    ("Update automatically", "Actualizar automáticamente"),
+    (
+        "Version {version} is installed. Restart OxideZap to use it.",
+        "La versión {version} está instalada. Reinicia OxideZap para usarla.",
+    ),
+    (
+        "Version {version} was not installed. The executable was not changed.",
+        "La versión {version} no se instaló. El ejecutable no cambió.",
+    ),
 ];
 
 /// Spanish translations keyed by the English source text.
@@ -1934,10 +1997,8 @@ fn spanish_translation(key: &str) -> Option<&'static str> {
         "A native Linux shell around the official WhatsApp Web experience." => {
             Some("Una carcasa nativa de Linux alrededor de la experiencia oficial de WhatsApp Web.")
         }
-        "A newer release is published on GitHub. OxideZap does not download or install it automatically." => {
-            Some(
-                "Hay una versión más reciente publicada en GitHub. OxideZap no la descarga ni la instala automáticamente.",
-            )
+        "A newer release is published on GitHub." => {
+            Some("Hay una versión más reciente publicada en GitHub.")
         }
         "A second global shortcut for instant privacy. A second press restores the windows that were visible." => {
             Some(
@@ -3234,6 +3295,54 @@ fn spanish_translation(key: &str) -> Option<&'static str> {
             Some(
                 "Mientras la aplicación está bloqueada, las notificaciones usan el nivel Oculto independientemente de la selección anterior.",
             )
+        }
+        "Automatic updates are not available in this installation." => {
+            Some("Las actualizaciones automáticas no están disponibles en esta instalación.")
+        }
+        "Download new releases in the background, verify their SHA-256 checksum, and install them. The new version starts the next time OxideZap opens; restart from this page when you are ready." => {
+            Some(
+                "Descarga las versiones nuevas en segundo plano, verifica su checksum SHA-256 y las instala. La versión nueva se inicia la próxima vez que abras OxideZap; reinicia desde esta página cuando quieras.",
+            )
+        }
+        "Flatpak updates come from the bundle or remote that installed OxideZap." => Some(
+            "Las actualizaciones de Flatpak provienen del bundle o del remoto que instaló OxideZap.",
+        ),
+        "Installing update {version}…" => Some("Instalando la actualización {version}…"),
+        "OxideZap cannot write to the folder that holds its executable." => {
+            Some("OxideZap no puede escribir en la carpeta que contiene su ejecutable.")
+        }
+        "OxideZap downloads the release and checks its SHA-256 checksum before replacing the executable." => {
+            Some(
+                "OxideZap descarga la versión y comprueba su checksum SHA-256 antes de reemplazar el ejecutable.",
+            )
+        }
+        "Restart now" => Some("Reiniciar ahora"),
+        "Retry install" => Some("Reintentar instalación"),
+        "The checksum did not match, so the download was discarded." => {
+            Some("El checksum no coincidió, así que la descarga se descartó.")
+        }
+        "The download failed. Check the network connection and try again." => {
+            Some("La descarga falló. Revisa la conexión de red y vuelve a intentarlo.")
+        }
+        "The downloaded archive could not be read." => {
+            Some("No se pudo leer el archivo descargado.")
+        }
+        "The executable could not be replaced." => Some("No se pudo reemplazar el ejecutable."),
+        "The new version starts the next time OxideZap opens. Restarting now saves your settings and reopens your accounts." => {
+            Some(
+                "La versión nueva se inicia la próxima vez que abras OxideZap. Reiniciar ahora guarda tu configuración y vuelve a abrir tus cuentas.",
+            )
+        }
+        "The release does not include the file this installation needs." => {
+            Some("La versión no incluye el archivo que necesita esta instalación.")
+        }
+        "The update could not be installed." => Some("No se pudo instalar la actualización."),
+        "Update automatically" => Some("Actualizar automáticamente"),
+        "Version {version} is installed. Restart OxideZap to use it." => {
+            Some("La versión {version} está instalada. Reinicia OxideZap para usarla.")
+        }
+        "Version {version} was not installed. The executable was not changed." => {
+            Some("La versión {version} no se instaló. El ejecutable no cambió.")
         }
         _ => None,
     }
