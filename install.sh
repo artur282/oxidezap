@@ -34,7 +34,16 @@ refresh_caches() {
         update-desktop-database "$APPDIR" >/dev/null 2>&1 || true
     fi
     if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-        gtk-update-icon-cache -q -t "$ICONS_ROOT" >/dev/null 2>&1 || true
+        # -f is required. Without it the tool keeps an existing cache that it
+        # considers newer than the icon directories, leaving the newly
+        # installed icons out of the cache. GTK trusts that cache and cannot
+        # find the icon, so the dock and app menu fall back to a generic
+        # placeholder instead of the OxideZap icon.
+        gtk-update-icon-cache -q -f -t "$ICONS_ROOT" >/dev/null 2>&1 || true
+    else
+        # Without the tool an existing cache stays stale and hides the new
+        # icons, while no cache at all makes GTK scan the icon directories.
+        rm -f "$ICONS_ROOT/icon-theme.cache"
     fi
 }
 
