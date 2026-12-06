@@ -30,7 +30,18 @@
     <binary>oxidezap</binary>
   </provides>
   <releases>
-    <release version="0.1.7" date="2026-12-06">
+    <release version="0.1.8" date="2026-12-06">
+      <description>
+        <p>Settings &gt; About gains an opt-in automatic update. When it is
+        enabled, OxideZap downloads the release asset that matches the
+        installation, verifies its SHA-256 against the release checksum list,
+        and replaces the AppImage or the installed binary. The new version
+        starts on the next launch, and About offers a restart button. Flatpak,
+        development builds, non-x86_64 systems, and read-only installations are
+        left to their package manager, and a failed download or checksum never
+        touches the current executable.</p>
+      </description>
+    </release>    <release version="0.1.7" date="2026-12-06">
       <description>
         <p>Each account now embeds WebKit in the GPUI window composition
         surface, so the page follows the window layout without the manual X11
