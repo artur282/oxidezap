@@ -30,6 +30,14 @@
     <binary>oxidezap</binary>
   </provides>
   <releases>
+    <release version="0.1.7" date="2026-12-06">
+      <description>
+        <p>Each account now embeds WebKit in the GPUI window composition
+        surface, so the page follows the window layout without the manual X11
+        overlay. Restored windows stay on an available monitor, HiDPI sizing is
+        correct, and the command palette takes keyboard focus.</p>
+      </description>
+    </release>
     <release version="0.1.6" date="2026-12-06">
       <description>
         <p>The installer now forces gtk-update-icon-cache to rewrite the icon
