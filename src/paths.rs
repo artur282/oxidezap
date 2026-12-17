@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -23,6 +24,40 @@ pub const PRIVATE_FILE_MODE: u32 = 0o600;
 pub fn create_private_dir(path: &Path) -> Result<()> {
     fs::create_dir_all(path).with_context(|| format!("could not create {}", path.display()))?;
     restrict_directory(path)
+}
+
+/// Returns a private per-user directory under the system temp directory for
+/// short-lived working files (sound sticker jobs, single-instance fallback).
+///
+/// The directory name includes the current uid. An existing path is accepted
+/// only when it is a real directory owned by this user (never a symlink); it
+/// is corrected to `0700` if needed. Any other shape is refused so a local
+/// attacker cannot redirect temp-file writes through `/tmp`.
+pub fn private_user_temp_dir(name: &str) -> Result<PathBuf> {
+    private_user_temp_dir_in(&std::env::temp_dir(), name)
+}
+
+/// Testable variant of [`private_user_temp_dir`] rooted at `parent`.
+pub fn private_user_temp_dir_in(parent: &Path, name: &str) -> Result<PathBuf> {
+    let uid = unsafe { libc::getuid() };
+    let path = parent.join(format!("{name}-{uid}"));
+    match fs::DirBuilder::new().mode(PRIVATE_DIR_MODE).create(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not create {}", path.display()));
+        }
+    }
+    let metadata = fs::symlink_metadata(&path)
+        .with_context(|| format!("could not inspect {}", path.display()))?;
+    if !metadata.file_type().is_dir() || metadata.uid() != uid {
+        anyhow::bail!("refusing unsafe private temp directory {}", path.display());
+    }
+    if metadata.permissions().mode() & 0o777 != PRIVATE_DIR_MODE {
+        fs::set_permissions(&path, fs::Permissions::from_mode(PRIVATE_DIR_MODE))
+            .with_context(|| format!("could not restrict {}", path.display()))?;
+    }
+    Ok(path)
 }
 
 /// Restrict an existing file to `0600` on Unix. Missing paths and symlinks are
@@ -539,6 +574,23 @@ mod tests {
                     .file_type()
                     .is_symlink()
             );
+        }
+
+        #[test]
+        fn private_temp_directory_is_private_and_refuses_symlinks() {
+            let root = tempfile::tempdir().unwrap();
+            let path = private_user_temp_dir_in(root.path(), "oxidezap-test").unwrap();
+            assert_eq!(mode(&path), 0o700);
+
+            let victim = root.path().join("victim");
+            fs::create_dir(&victim).unwrap();
+            set_mode(&victim, 0o755);
+            let link_parent = tempfile::tempdir().unwrap();
+            let uid = unsafe { libc::getuid() };
+            let link = link_parent.path().join(format!("oxidezap-test-{uid}"));
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(private_user_temp_dir_in(link_parent.path(), "oxidezap-test").is_err());
+            assert_eq!(mode(&victim), 0o755);
         }
     }
 }

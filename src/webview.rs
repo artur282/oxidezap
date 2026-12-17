@@ -52,6 +52,8 @@ pub const WHATSAPP_URL: &str = "https://web.whatsapp.com/";
 /// the stylesheet only when the committed document URL matches one of them,
 /// so non-WhatsApp pages never receive the experimental CSS.
 const CUSTOM_CSS_ALLOW_PATTERNS: &[&str] = &["https://web.whatsapp.com/*"];
+/// At most this many ffmpeg sticker conversions may run at once.
+const MAX_CONCURRENT_STICKER_CONVERSIONS: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadState {
@@ -346,6 +348,13 @@ pub enum GtkCommand {
         account_id: String,
         enabled: bool,
     },
+    /// Result of an off-thread sound sticker conversion, delivered back to
+    /// the GTK main thread so JavaScript runs on the right thread.
+    StickerConverted {
+        account_id: String,
+        id: String,
+        result: Result<sound_stickers::ConvertedMedia, String>,
+    },
     Close {
         account_id: String,
     },
@@ -507,6 +516,7 @@ pub fn spawn(
     notifications_enabled: bool,
 ) -> Result<GtkHandle> {
     let (command_tx, command_rx) = unbounded::<GtkCommand>();
+    let handle_tx = command_tx.clone();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
 
     std::thread::Builder::new()
@@ -544,6 +554,8 @@ pub fn spawn(
                 connection_poll: Rc::new(Cell::new(PerformanceCadence::NORMAL.connection_report)),
                 media_transfers: Rc::new(RefCell::new(HashMap::new())),
                 pending_composition_bounds: HashMap::new(),
+                command_tx: command_tx.clone(),
+                sticker_conversions: Rc::new(Cell::new(0)),
             }));
 
             let command_state = state.clone();
@@ -584,7 +596,7 @@ pub fn spawn(
         .recv_timeout(Duration::from_secs(10))
         .context("GTK/WebKit thread did not start in time")??;
 
-    Ok(GtkHandle { tx: command_tx })
+    Ok(GtkHandle { tx: handle_tx })
 }
 
 struct GtkState {
@@ -626,6 +638,11 @@ struct GtkState {
     /// account window renders and reports its content size before the WebKit
     /// view is created, so the size is kept here and applied by `Create`.
     pending_composition_bounds: HashMap<String, (i32, i32)>,
+    /// Sender back to this GTK command loop, used by async workers such as the
+    /// sound sticker converter.
+    command_tx: Sender<GtkCommand>,
+    /// Number of sound sticker conversions currently running off-thread.
+    sticker_conversions: Rc<Cell<u32>>,
 }
 
 struct WebEntry {
@@ -815,6 +832,8 @@ fn handle_command(command: GtkCommand, state: &mut GtkState) {
                 reduce_motion,
                 state.connection_poll.clone(),
                 state.media_transfers.clone(),
+                state.command_tx.clone(),
+                state.sticker_conversions.clone(),
             ) {
                 Ok(mut entry) => {
                     if composition_xid.is_some() && entry.composition_xid.is_none() {
@@ -1166,6 +1185,36 @@ fn handle_command(command: GtkCommand, state: &mut GtkState) {
                 entry.window.set_keep_above(enabled);
             }
         }
+        GtkCommand::StickerConverted {
+            account_id,
+            id,
+            result,
+        } => {
+            state
+                .sticker_conversions
+                .set(state.sticker_conversions.get().saturating_sub(1));
+            let Some(entry) = state.entries.get(&account_id) else {
+                return;
+            };
+            let (media, error) = match result {
+                Ok(media) => {
+                    info!(account_id = %account_id, id = %id, "sound sticker media converted");
+                    (media, None)
+                }
+                Err(error) => {
+                    warn!(account_id = %account_id, id = %id, %error, "sound sticker conversion failed");
+                    (sound_stickers::ConvertedMedia::default(), Some(error))
+                }
+            };
+            let script = sound_stickers::delivery_script(&id, &media, error.as_deref());
+            entry.webview.evaluate_javascript(
+                &script,
+                None,
+                None,
+                None::<&gtk::gio::Cancellable>,
+                |_result| {},
+            );
+        }
         GtkCommand::Quit => {
             for (_, mut entry) in state.entries.drain() {
                 entry.close();
@@ -1403,6 +1452,8 @@ fn create_entry(
     reduce_motion: bool,
     connection_poll: Rc<Cell<Duration>>,
     media_transfers: Rc<RefCell<HashMap<String, MediaTransfer>>>,
+    command_tx: Sender<GtkCommand>,
+    sticker_conversions: Rc<Cell<u32>>,
 ) -> Result<WebEntry> {
     crate::paths::create_private_dir(data_dir)?;
     crate::paths::create_private_dir(cache_dir)?;
@@ -1445,12 +1496,6 @@ fn create_entry(
         .build();
     apply_spell_checking(&context, writing);
     let user_content = UserContentManager::new();
-    connect_connection_script(
-        &user_content,
-        account_id,
-        events.clone(),
-        connection_poll.get(),
-    );
     apply_user_stylesheets(
         &user_content,
         appearance,
@@ -1459,15 +1504,6 @@ fn create_entry(
     let downloads = Rc::new(Cell::new(0));
     let media_enabled = Rc::new(Cell::new(media_actions));
     let content_focused = Rc::new(Cell::new(false));
-    connect_media_script(
-        &user_content,
-        account_id,
-        events.clone(),
-        download_layout.clone(),
-        media_transfers,
-        downloads.clone(),
-        media_actions,
-    );
     let webview =
         webkit2gtk::WebView::new_with_context_and_user_content_manager(&context, &user_content);
     webview.set_hexpand(true);
@@ -1482,7 +1518,32 @@ fn create_entry(
         settings.set_enable_write_console_messages_to_stdout(cfg!(debug_assertions));
     }
     webview.set_zoom_level(zoom);
-    connect_sound_sticker_script(&user_content, account_id, webview.clone());
+    // Scripts and message handlers are attached after the view exists so the
+    // handlers can check the current top-level URI before trusting a message.
+    connect_connection_script(
+        &user_content,
+        account_id,
+        events.clone(),
+        connection_poll.get(),
+        webview.downgrade(),
+    );
+    connect_media_script(
+        &user_content,
+        account_id,
+        events.clone(),
+        download_layout.clone(),
+        media_transfers,
+        downloads.clone(),
+        media_actions,
+        webview.downgrade(),
+    );
+    connect_sound_sticker_script(
+        &user_content,
+        account_id,
+        webview.downgrade(),
+        command_tx,
+        sticker_conversions,
+    );
 
     connect_webview_signals(
         &webview,
@@ -1709,11 +1770,45 @@ fn connection_poll_script(poll: Duration) -> String {
     )
 }
 
+/// Message handlers are reachable from every page loaded in the WebView, even
+/// when the injected script itself is allow-listed. Only the real WhatsApp Web
+/// top-level document may drive the native handlers.
+fn trusted_whatsapp_page(uri: &str) -> bool {
+    let Ok(url) = url::Url::parse(uri.trim()) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("web.whatsapp.com"))
+}
+
+fn page_is_trusted(page: &glib::WeakRef<webkit2gtk::WebView>) -> bool {
+    page.upgrade().is_some_and(|webview| {
+        webview
+            .uri()
+            .is_some_and(|uri| trusted_whatsapp_page(uri.as_str()))
+    })
+}
+
+fn deliver_sticker_error(webview: &webkit2gtk::WebView, id: &str, message: &str) {
+    let error_media = sound_stickers::ConvertedMedia::default();
+    let script = sound_stickers::delivery_script(id, &error_media, Some(message));
+    webview.evaluate_javascript(
+        &script,
+        None,
+        None,
+        None::<&gtk::gio::Cancellable>,
+        |_result| {},
+    );
+}
+
 fn connect_connection_script(
     manager: &UserContentManager,
     account_id: &str,
     events: Sender<GtkEvent>,
     poll: Duration,
+    page: glib::WeakRef<webkit2gtk::WebView>,
 ) {
     if !manager.register_script_message_handler(CONNECTION_MESSAGE_HANDLER) {
         warn!(account_id = %account_id, "could not register the connection message handler");
@@ -1735,6 +1830,10 @@ fn connect_connection_script(
     manager.connect_script_message_received(
         Some(CONNECTION_MESSAGE_HANDLER),
         move |_manager, result| {
+            if !page_is_trusted(&page) {
+                debug!(account_id = %script_account, "ignored a connection report from an untrusted page");
+                return;
+            }
             let Some(value) = result.js_value() else {
                 return;
             };
@@ -1758,7 +1857,9 @@ fn connect_connection_script(
 fn connect_sound_sticker_script(
     manager: &UserContentManager,
     account_id: &str,
-    webview: webkit2gtk::WebView,
+    page: glib::WeakRef<webkit2gtk::WebView>,
+    commands: Sender<GtkCommand>,
+    conversions: Rc<Cell<u32>>,
 ) {
     if !manager.register_script_message_handler(MESSAGE_HANDLER) {
         warn!(account_id = %account_id, "could not register the sound sticker message handler");
@@ -1775,6 +1876,16 @@ fn connect_sound_sticker_script(
     let script_account = account_id.to_string();
     let jobs = Rc::new(RefCell::new(sound_stickers::ConversionJobs::default()));
     manager.connect_script_message_received(Some(MESSAGE_HANDLER), move |_manager, result| {
+        let Some(webview) = page.upgrade() else {
+            return;
+        };
+        if !webview
+            .uri()
+            .is_some_and(|uri| trusted_whatsapp_page(uri.as_str()))
+        {
+            debug!(account_id = %script_account, "ignored a sound sticker message from an untrusted page");
+            return;
+        }
         let Some(value) = result.js_value() else {
             return;
         };
@@ -1807,9 +1918,9 @@ fn connect_sound_sticker_script(
             sound_stickers::PageMessage::ConvertBegin {
                 id, visual_name, visual_mime, audio_name, audio_mime, seconds, pack, author,
             } => {
-                info!(account_id = %script_account, id = %id, "sound sticker conversion started");
-                jobs.borrow_mut().begin(sound_stickers::ConversionJobInput {
-                    id,
+                let job_id = id.clone();
+                let accepted = jobs.borrow_mut().begin(sound_stickers::ConversionJobInput {
+                    id: job_id,
                     visual_name,
                     visual_mime,
                     audio_name,
@@ -1818,6 +1929,16 @@ fn connect_sound_sticker_script(
                     pack,
                     author,
                 });
+                if accepted {
+                    info!(account_id = %script_account, id = %id, "sound sticker conversion started");
+                } else {
+                    warn!(account_id = %script_account, id = %id, "rejected a sound sticker conversion");
+                    deliver_sticker_error(
+                        &webview,
+                        &id,
+                        "Too many pending sound sticker conversions. Wait for one to finish and try again.",
+                    );
+                }
             }
             sound_stickers::PageMessage::ConvertChunk { id, field, data } => {
                 if jobs.borrow_mut().add_chunk(&id, &field, &data).is_none() {
@@ -1829,31 +1950,41 @@ fn connect_sound_sticker_script(
                 let Some(job) = jobs.borrow_mut().finish(&id) else {
                     return;
                 };
-                let empty = sound_stickers::ConvertedMedia {
-                    webp_base64: String::new(),
-                    ogg_base64: String::new(),
-                    mime: String::new(),
-                    seconds: 0.0,
-                };
-                let script = match sound_stickers::convert(&job) {
-                    Ok(media) => {
-                        info!(account_id = %script_account, id = %id, "sound sticker media converted");
-                        sound_stickers::delivery_script(&id, &media, None)
-                    }
-                    Err(error) => {
-                        warn!(account_id = %script_account, id = %id, %error,
-                            "sound sticker conversion failed");
-                        sound_stickers::delivery_script(&id, &empty, Some(&error.to_string()))
-                    }
-                };
-                sound_stickers::cleanup(&id);
-                webview.evaluate_javascript(
-                    &script,
-                    None,
-                    None,
-                    None::<&gtk::gio::Cancellable>,
-                    |_result| {},
-                );
+                if conversions.get() >= MAX_CONCURRENT_STICKER_CONVERSIONS {
+                    warn!(account_id = %script_account, id = %id, "sound sticker conversion limit reached");
+                    deliver_sticker_error(
+                        &webview,
+                        &id,
+                        "Too many sound sticker conversions are already running. Wait for one to finish and try again.",
+                    );
+                    return;
+                }
+                conversions.set(conversions.get().saturating_add(1));
+                let worker_commands = commands.clone();
+                let worker_account = script_account.clone();
+                let worker_id = id.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("oxidezap-sticker".into())
+                    .spawn(move || {
+                        let result =
+                            sound_stickers::convert(&job).map_err(|error| error.to_string());
+                        sound_stickers::cleanup(&job.id);
+                        let _ = worker_commands.send(GtkCommand::StickerConverted {
+                            account_id: worker_account,
+                            id: worker_id,
+                            result,
+                        });
+                    });
+                if let Err(error) = spawned {
+                    conversions.set(conversions.get().saturating_sub(1));
+                    warn!(account_id = %script_account, id = %id, %error,
+                        "could not start the sound sticker worker");
+                    deliver_sticker_error(
+                        &webview,
+                        &id,
+                        "Could not start the sound sticker conversion.",
+                    );
+                }
             }
         }
     });
@@ -1900,6 +2031,10 @@ const MEDIA_CHUNK_BYTES: usize = 384 * 1024;
 const MEDIA_MAX_CHUNK_BASE64: usize = MEDIA_CHUNK_BYTES.div_ceil(3) * 4 + 8;
 const MEDIA_MESSAGE_MAX_BYTES: usize = MEDIA_MAX_CHUNK_BASE64 + 4096;
 const MEDIA_TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
+/// Bounds concurrent page-streamed transfers so a hostile page cannot pin
+/// hundreds of megabytes or create an unbounded number of reservation files.
+const MAX_ACTIVE_MEDIA_TRANSFERS: usize = 4;
+const MAX_ACTIVE_MEDIA_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MediaKind {
@@ -1935,6 +2070,7 @@ enum MediaRejection {
     TooLarge,
     Empty,
     Malformed,
+    UnsafeOpen,
 }
 
 impl MediaRejection {
@@ -1955,6 +2091,9 @@ impl MediaRejection {
             }
             MediaRejection::Empty => "WhatsApp did not expose any data for this media.",
             MediaRejection::Malformed => "The media link is not valid.",
+            MediaRejection::UnsafeOpen => {
+                "Only safe image, video, audio, and document files can be opened. Use Save for other files."
+            }
         }
     }
 }
@@ -2068,12 +2207,71 @@ fn allowed_media_url(raw: &str) -> Result<(), MediaRejection> {
     }
 }
 
+/// Extensions that must never be handed to the desktop opener from a page
+/// message. `Document` media is allowed to open ordinary office/archive files,
+/// but never executables, scripts, shell launchers, or active web content.
+const UNSAFE_OPEN_EXTENSIONS: &[&str] = &[
+    "desktop", "sh", "bash", "zsh", "fish", "py", "pl", "rb", "js", "mjs", "cjs", "jar",
+    "appimage", "bin", "run", "exe", "bat", "cmd", "ps1", "vbs", "scr", "com", "pif", "lnk", "url",
+    "webloc", "htm", "html", "xhtml", "svg", "php", "cgi",
+];
+
+fn open_file_allowed(kind: MediaKind, filename: &str) -> bool {
+    let Some((stem, extension)) = filename.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    let extension = extension.trim().to_ascii_lowercase();
+    if extension.is_empty() || UNSAFE_OPEN_EXTENSIONS.contains(&extension.as_str()) {
+        return false;
+    }
+    match kind {
+        MediaKind::Image => matches!(
+            extension.as_str(),
+            "jpg"
+                | "jpeg"
+                | "png"
+                | "webp"
+                | "gif"
+                | "bmp"
+                | "avif"
+                | "heic"
+                | "heif"
+                | "tif"
+                | "tiff"
+        ),
+        MediaKind::Video => matches!(
+            extension.as_str(),
+            "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "3gp" | "mpeg" | "mpg"
+        ),
+        MediaKind::Audio => matches!(
+            extension.as_str(),
+            "mp3" | "m4a" | "aac" | "ogg" | "opus" | "wav" | "flac" | "amr" | "wma"
+        ),
+        MediaKind::Document => true,
+    }
+}
+
+fn media_transfer_capacity_available(
+    active_count: usize,
+    active_bytes: u64,
+    incoming_bytes: u64,
+) -> bool {
+    active_count < MAX_ACTIVE_MEDIA_TRANSFERS
+        && active_bytes.saturating_add(incoming_bytes) <= MAX_ACTIVE_MEDIA_BYTES
+}
+
 fn validate_media_request(request: &MediaRequest) -> Result<(), MediaRejection> {
     if request.view_once {
         return Err(MediaRejection::ViewOnce);
     }
     if request.action == MediaAction::Copy && request.kind != MediaKind::Image {
         return Err(MediaRejection::UnsupportedAction);
+    }
+    if request.action == MediaAction::Open && !open_file_allowed(request.kind, &request.filename) {
+        return Err(MediaRejection::UnsafeOpen);
     }
     if request.total_bytes == 0 {
         return Err(MediaRejection::Empty);
@@ -2659,8 +2857,23 @@ fn begin_media_transfer(
         });
         return;
     }
-    if transfers.borrow().contains_key(&id) {
-        return;
+    {
+        let transfers = transfers.borrow();
+        if transfers.contains_key(&id) {
+            return;
+        }
+        let active_bytes = transfers.values().fold(0u64, |total, transfer| {
+            total.saturating_add(transfer.total_bytes)
+        });
+        if !media_transfer_capacity_available(transfers.len(), active_bytes, request.total_bytes) {
+            let _ = events.send(GtkEvent::MediaFailed {
+                account_id: account_id.to_string(),
+                message:
+                    "Too many media transfers are active. Wait for one to finish and try again."
+                        .to_string(),
+            });
+            return;
+        }
     }
 
     let mut path = None;
@@ -2708,7 +2921,7 @@ fn begin_media_transfer(
             action: request.action,
             path,
             total_bytes: request.total_bytes,
-            bytes: Vec::with_capacity(request.total_bytes as usize),
+            bytes: Vec::new(),
             last_progress: Instant::now(),
             recorded,
             active_downloads: active_downloads.clone(),
@@ -2919,6 +3132,7 @@ fn prune_media_transfers(state: &mut GtkState, now: Instant) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn connect_media_script(
     manager: &UserContentManager,
     account_id: &str,
@@ -2927,6 +3141,7 @@ fn connect_media_script(
     transfers: Rc<RefCell<HashMap<String, MediaTransfer>>>,
     active_downloads: Rc<Cell<u32>>,
     enabled: bool,
+    page: glib::WeakRef<webkit2gtk::WebView>,
 ) {
     if !manager.register_script_message_handler(MEDIA_MESSAGE_HANDLER) {
         warn!(account_id = %account_id, "could not register the media message handler");
@@ -2944,6 +3159,10 @@ fn connect_media_script(
     manager.connect_script_message_received(
         Some(MEDIA_MESSAGE_HANDLER),
         move |_manager, result| {
+            if !page_is_trusted(&page) {
+                debug!(account_id = %script_account, "ignored a media message from an untrusted page");
+                return;
+            }
             let Some(value) = result.js_value() else {
                 return;
             };
@@ -5251,12 +5470,97 @@ mod tests {
         let mut audio = normal_image_request();
         audio.kind = MediaKind::Audio;
         audio.action = MediaAction::Open;
+        audio.filename = "voice.ogg".to_string();
         assert_eq!(validate_media_request(&audio), Ok(()));
 
         let mut document = normal_image_request();
         document.kind = MediaKind::Document;
         document.action = MediaAction::Open;
+        document.filename = "report.pdf".to_string();
         assert_eq!(validate_media_request(&document), Ok(()));
+    }
+
+    #[test]
+    fn open_action_rejects_dangerous_and_mismatched_extensions() {
+        for (kind, filename) in [
+            (MediaKind::Document, "payload.desktop"),
+            (MediaKind::Document, "script.sh"),
+            (MediaKind::Document, "page.html"),
+            (MediaKind::Document, "vector.svg"),
+            (MediaKind::Image, "photo.desktop"),
+            (MediaKind::Image, "clip.mp4"),
+            (MediaKind::Video, "photo.png"),
+            (MediaKind::Audio, "voice.html"),
+            (MediaKind::Document, "noextension"),
+            (MediaKind::Document, ".desktop"),
+        ] {
+            assert!(
+                !open_file_allowed(kind, filename),
+                "{filename} for {kind:?}"
+            );
+            let mut request = normal_image_request();
+            request.kind = kind;
+            request.action = MediaAction::Open;
+            request.filename = filename.to_string();
+            assert_eq!(
+                validate_media_request(&request),
+                Err(MediaRejection::UnsafeOpen)
+            );
+        }
+        for (kind, filename) in [
+            (MediaKind::Image, "photo.jpg"),
+            (MediaKind::Video, "clip.mp4"),
+            (MediaKind::Audio, "voice.ogg"),
+            (MediaKind::Document, "report.pdf"),
+            (MediaKind::Document, "archive.zip"),
+        ] {
+            assert!(open_file_allowed(kind, filename), "{filename}");
+        }
+        // Save still permits a document with an unusual extension; only Open is
+        // constrained by the desktop-handler policy.
+        let mut save = normal_image_request();
+        save.kind = MediaKind::Document;
+        save.filename = "readme.txt".to_string();
+        assert_eq!(validate_media_request(&save), Ok(()));
+    }
+
+    #[test]
+    fn media_transfer_capacity_is_bounded() {
+        assert!(media_transfer_capacity_available(0, 0, MEDIA_MAX_BYTES));
+        assert!(!media_transfer_capacity_available(
+            MAX_ACTIVE_MEDIA_TRANSFERS,
+            0,
+            1
+        ));
+        assert!(media_transfer_capacity_available(
+            MAX_ACTIVE_MEDIA_TRANSFERS - 1,
+            MAX_ACTIVE_MEDIA_BYTES - MEDIA_MAX_BYTES,
+            MEDIA_MAX_BYTES
+        ));
+        assert!(!media_transfer_capacity_available(
+            1,
+            MAX_ACTIVE_MEDIA_BYTES - 1,
+            2
+        ));
+    }
+
+    #[test]
+    fn only_https_web_whatsapp_pages_are_trusted_for_native_handlers() {
+        assert!(trusted_whatsapp_page("https://web.whatsapp.com/"));
+        assert!(trusted_whatsapp_page(
+            "https://web.whatsapp.com/send?phone=1"
+        ));
+        for uri in [
+            "http://web.whatsapp.com/",
+            "https://web.whatsapp.com.evil.test/",
+            "https://example.com/",
+            "data:text/html,<script>alert(1)</script>",
+            "blob:https://web.whatsapp.com/abc",
+            "not a url",
+            "",
+        ] {
+            assert!(!trusted_whatsapp_page(uri), "{uri}");
+        }
     }
 
     #[test]
