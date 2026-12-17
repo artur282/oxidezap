@@ -4480,7 +4480,11 @@ impl AppModel {
             warn!("the installed update has no launchable target");
             return;
         };
-        match relaunch_after_exit(target.path()) {
+        let launcher = relaunch_target_path(
+            target.path(),
+            std::env::var_os("OXIDEZAP_LAUNCHER").map(PathBuf::from),
+        );
+        match relaunch_after_exit(&launcher) {
             Ok(guard) => {
                 self.restart_guard = Some(guard);
                 self.quit(cx);
@@ -5537,6 +5541,16 @@ pub fn account_list_text(settings: &Settings) -> String {
     output
 }
 
+/// After an in-place binary update, relaunch through the installed launcher
+/// when OxideZap was started inside its bubblewrap WebRTC sandbox; executing
+/// `oxidezap-bin` directly would drop WebRTC until the next normal launch.
+fn relaunch_target_path(target: &Path, launcher: Option<PathBuf>) -> PathBuf {
+    match launcher {
+        Some(path) if path.is_file() => path,
+        _ => target.to_path_buf(),
+    }
+}
+
 /// Starts `path` once this process exits. The child inherits the read end of a
 /// pipe, and the caller keeps the write end open until the process ends, so the
 /// replacement never races the single-instance lock owned by the old process.
@@ -6518,5 +6532,33 @@ mod tests {
             clamp_to_available_monitors(&source, &test_monitors()).x,
             740.0
         );
+    }
+
+    #[test]
+    fn update_restart_uses_the_installed_launcher_when_present() {
+        let target = std::path::PathBuf::from("/home/test/.local/bin/oxidezap-bin");
+        assert_eq!(
+            relaunch_target_path(&target, None),
+            std::path::PathBuf::from("/home/test/.local/bin/oxidezap-bin")
+        );
+        let launcher = std::env::temp_dir().join(format!(
+            "oxidezap-launcher-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::write(&launcher, "#!/bin/sh\n").expect("write launcher");
+        assert_eq!(
+            relaunch_target_path(&target, Some(launcher.clone())),
+            launcher
+        );
+        let missing = launcher.with_extension("missing");
+        assert_eq!(
+            relaunch_target_path(&target, Some(missing)),
+            std::path::PathBuf::from("/home/test/.local/bin/oxidezap-bin")
+        );
+        let _ = std::fs::remove_file(launcher);
     }
 }

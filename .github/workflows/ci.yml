@@ -82,6 +82,7 @@ jobs:
       - name: Check shell syntax
         run: |
           bash -n install.sh
+          bash -n scripts/oxidezap-webrtc.sh
           bash -n packaging/appimage/AppRun
           bash -n packaging/appimage/build-appimage.sh
           bash -n packaging/flatpak/build-flatpak.sh

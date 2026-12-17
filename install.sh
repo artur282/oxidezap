@@ -77,6 +77,7 @@ done
 if [ "$UNINSTALL" -eq 1 ]; then
     rm -f \
         "$BINDIR/oxidezap" \
+        "$BINDIR/oxidezap-bin" \
         "$APPDIR/$APP_ID.desktop" \
         "$APPDIR/oxidezap.desktop" \
         "$METAINFODIR/$APP_ID.metainfo.xml" \
@@ -127,8 +128,9 @@ fi
 DESKTOP_SOURCE="$SCRIPT_DIR/packaging/$APP_ID.desktop"
 ICON_SOURCE="$SCRIPT_DIR/assets/oxidezap.svg"
 METAINFO_SOURCE="$SCRIPT_DIR/packaging/oxidezap.metainfo.xml"
+LAUNCHER_SOURCE="$SCRIPT_DIR/scripts/oxidezap-webrtc.sh"
 
-for file in "$DESKTOP_SOURCE" "$ICON_SOURCE"; do
+for file in "$DESKTOP_SOURCE" "$ICON_SOURCE" "$LAUNCHER_SOURCE"; do
     if [ ! -f "$file" ]; then
         echo "error: missing $file" >&2
         exit 1
@@ -151,7 +153,8 @@ esac
 
 mkdir -p "$BINDIR" "$APPDIR" "$ICONDIR" "$METAINFODIR"
 
-install -m755 "$BINARY" "$BINDIR/oxidezap"
+install -m755 "$BINARY" "$BINDIR/oxidezap-bin"
+install -m755 "$LAUNCHER_SOURCE" "$BINDIR/oxidezap"
 install -m644 "$ICON_SOURCE" "$ICONDIR/$APP_ID.svg"
 for size in 64 128 256 512; do
     install -Dm644 "$SCRIPT_DIR/assets/oxidezap-${size}.png" \
@@ -186,7 +189,8 @@ else
 fi
 
 echo "Installed $APP_NAME:"
-echo "  binary:   $BINDIR/oxidezap"
+echo "  binary:   $BINDIR/oxidezap-bin"
+echo "  launcher: $BINDIR/oxidezap"
 echo "  desktop:  $APPDIR/$APP_ID.desktop"
 echo "  icon:     $ICONDIR/$APP_ID.svg"
 if [ -f "$METAINFO_SOURCE" ]; then

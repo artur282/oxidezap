@@ -52,10 +52,12 @@ jobs:
         run: |
           set -eu
           name="oxidezap-${GITHUB_REF_NAME}-x86_64-linux"
-          mkdir -p "dist/${name}/packaging" "dist/${name}/assets"
+          mkdir -p "dist/${name}/packaging" "dist/${name}/assets" "dist/${name}/scripts"
           cp target/release/oxidezap "dist/${name}/oxidezap"
           cp README.md LICENSE install.sh "dist/${name}/"
-          chmod +x "dist/${name}/oxidezap" "dist/${name}/install.sh"
+          cp scripts/oxidezap-webrtc.sh "dist/${name}/scripts/"
+          chmod +x "dist/${name}/oxidezap" "dist/${name}/install.sh" \
+            "dist/${name}/scripts/oxidezap-webrtc.sh"
           cp packaging/io.github.artur282.OxideZap.desktop \
             packaging/oxidezap.metainfo.xml "dist/${name}/packaging/"
           cp assets/oxidezap.svg assets/oxidezap-64.png assets/oxidezap-128.png \
