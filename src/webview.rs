@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
-use glib::translate::{ToGlibPtr, from_glib_full};
+use glib::translate::{ToGlibPtr, ToGlibPtrMut, from_glib_full};
 use gtk::prelude::*;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -260,6 +260,13 @@ pub enum GtkCommand {
     Hide {
         account_id: String,
     },
+    /// Applies GPUI window focus to the embedded page. Composition windows
+    /// use a foreign GdkWindow wrapper, so GDK ignores their X11 focus events
+    /// and WebKit has to be notified explicitly.
+    SetContentFocus {
+        account_id: String,
+        focused: bool,
+    },
     SetEmbeddedBounds {
         account_id: String,
         width: i32,
@@ -363,6 +370,16 @@ impl GtkHandle {
     pub fn hide(&self, account_id: &str) {
         self.send(GtkCommand::Hide {
             account_id: account_id.to_string(),
+        });
+    }
+
+    /// Tells an embedded composition view whether its page should be focused.
+    /// The parent GPUI window owns the real X11 activation; a foreign GDK
+    /// wrapper never receives focus events on its own.
+    pub fn set_content_focus(&self, account_id: &str, focused: bool) {
+        self.send(GtkCommand::SetContentFocus {
+            account_id: account_id.to_string(),
+            focused,
         });
     }
 
@@ -637,10 +654,30 @@ struct WebEntry {
     /// re-evaluated after every full load so a setting change survives a
     /// reload, not only the live document.
     media_enabled: Rc<Cell<bool>>,
+    /// Whether the embedded page should report itself as focused. Shared with
+    /// the load handler so a reload restores the state without a new command.
+    content_focused: Rc<Cell<bool>>,
 }
 
 impl WebEntry {
+    fn set_content_focus(&mut self, focused: bool) {
+        // A normal transient overlay is managed by the window manager and gets
+        // real focus events from GTK; only the embedded foreign window needs
+        // them synthesized.
+        if self.composition_xid.is_none() || self.content_focused.get() == focused {
+            return;
+        }
+        self.content_focused.set(focused);
+        if focused {
+            self.webview.grab_focus();
+            send_focus_change(&self.window, true);
+        } else {
+            send_focus_change(&self.window, false);
+        }
+    }
+
     fn hide(&mut self) {
+        self.set_content_focus(false);
         if self.window.is_visible() {
             self.window.hide();
         }
@@ -826,6 +863,14 @@ fn handle_command(command: GtkCommand, state: &mut GtkState) {
             if let Some(entry) = state.entries.get_mut(&account_id) {
                 entry.visible = false;
                 entry.hide();
+            }
+        }
+        GtkCommand::SetContentFocus {
+            account_id,
+            focused,
+        } => {
+            if let Some(entry) = state.entries.get_mut(&account_id) {
+                entry.set_content_focus(focused);
             }
         }
         GtkCommand::SetEmbeddedBounds {
@@ -1388,6 +1433,7 @@ fn create_entry(
     );
     let downloads = Rc::new(Cell::new(0));
     let media_enabled = Rc::new(Cell::new(media_actions));
+    let content_focused = Rc::new(Cell::new(false));
     connect_media_script(
         &user_content,
         account_id,
@@ -1420,6 +1466,7 @@ fn create_entry(
         notifications_enabled,
         window.clone(),
         media_enabled.clone(),
+        content_focused.clone(),
         connection_poll,
     );
     let drop_events = events.clone();
@@ -1505,6 +1552,7 @@ fn create_entry(
         closing,
         downloads,
         media_enabled,
+        content_focused,
     })
 }
 
@@ -2938,6 +2986,45 @@ fn apply_spell_checking(context: &webkit2gtk::WebContext, writing: &WritingSetti
     context.set_spell_checking_languages(&languages);
 }
 
+/// Delivers a synthetic focus transition to a GtkWindow whose real GdkWindow
+/// is a GDK foreign wrapper around the X11 composition container. Such a window
+/// is never activated by GDK, so WebKit would otherwise keep its document
+/// unfocused forever: WhatsApp then withholds read receipts and treats the page
+/// as inactive.
+fn send_focus_change(window: &gtk::Window, focused: bool) {
+    let mut event = gtk::gdk::Event::new(gtk::gdk::EventType::FocusChange);
+    unsafe {
+        let raw =
+            <gtk::gdk::Event as ToGlibPtrMut<'_, *mut gtk::gdk::ffi::GdkEvent>>::to_glib_none_mut(
+                &mut event,
+            )
+            .0;
+        let ptr = raw as *mut gtk::gdk::ffi::GdkEventFocus;
+        // `gdk_event_free` releases the event's window reference, so the
+        // synthetic event must own one. Borrowing the widget's window here
+        // would over-unref it and crash during a later focus change.
+        (*ptr).window = window
+            .window()
+            .as_ref()
+            .map(|gdk_window| {
+                glib::gobject_ffi::g_object_ref(
+                    <gtk::gdk::Window as ToGlibPtr<'_, *mut gtk::gdk::ffi::GdkWindow>>::to_glib_none(
+                        gdk_window,
+                    )
+                    .0 as *mut glib::gobject_ffi::GObject,
+                ) as *mut gtk::gdk::ffi::GdkWindow
+            })
+            .unwrap_or(std::ptr::null_mut());
+        (*ptr).in_ = i16::from(focused);
+    }
+    let signal = if focused {
+        "focus-in-event"
+    } else {
+        "focus-out-event"
+    };
+    let _ = window.emit_by_name::<bool>(signal, &[&event]);
+}
+
 /// WebKitGTK's default website autoplay policy is `AllowWithoutSound`, which
 /// requires a transient user gesture for every unmuted media element. WhatsApp
 /// Web fetches, decrypts, and attaches voice notes and videos asynchronously
@@ -2955,6 +3042,7 @@ fn navigation_website_policies() -> WebsitePolicies {
         .build()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn connect_webview_signals(
     webview: &webkit2gtk::WebView,
     account_id: &str,
@@ -2962,11 +3050,13 @@ fn connect_webview_signals(
     notifications_enabled: bool,
     parent_window: gtk::Window,
     media_enabled: Rc<Cell<bool>>,
+    content_focused: Rc<Cell<bool>>,
     connection_poll: Rc<Cell<Duration>>,
 ) {
     let load_account = account_id.to_string();
     let load_events = events.clone();
     let load_media = media_enabled;
+    let load_focus_window = parent_window.clone();
     webview.connect_load_changed(move |webview, event| {
         let state = match event {
             webkit2gtk::LoadEvent::Started => LoadState::Started,
@@ -2976,6 +3066,10 @@ fn connect_webview_signals(
             _ => return,
         };
         if state == LoadState::Finished {
+            if content_focused.get() {
+                webview.grab_focus();
+                send_focus_change(&load_focus_window, true);
+            }
             let script = media_toggle_script(load_media.get());
             webview.evaluate_javascript(
                 &script,

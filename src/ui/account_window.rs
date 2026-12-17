@@ -23,6 +23,8 @@ pub struct AccountWindow {
     focus_handle: FocusHandle,
     last_title: String,
     appearance_subscription: Option<Subscription>,
+    activation_subscription: Option<Subscription>,
+    visibility_subscription: Option<Subscription>,
     drop_hover: bool,
     drop_poll: bool,
     composition_surface: Option<WindowCompositionSurface>,
@@ -38,6 +40,8 @@ impl AccountWindow {
             focus_handle: cx.focus_handle(),
             last_title: String::new(),
             appearance_subscription: None,
+            activation_subscription: None,
+            visibility_subscription: None,
             drop_hover: false,
             drop_poll: false,
             composition_surface: None,
@@ -170,6 +174,17 @@ impl AccountWindow {
             cx.stop_propagation();
         }
     }
+
+    /// Keeps the embedded WebKit page's focus aligned with the real X11
+    /// activation of its GPUI window. The composition container uses a foreign
+    /// GdkWindow wrapper, so GDK drops X focus events and the page would
+    /// otherwise never become focused (blocking read receipts).
+    fn sync_content_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let focused = window.is_window_active() && window.is_visible();
+        let account_id = self.account_id.clone();
+        self.model
+            .update(cx, |model, _| model.set_content_focus(&account_id, focused));
+    }
 }
 
 impl Focusable for AccountWindow {
@@ -190,6 +205,19 @@ impl Render for AccountWindow {
         if self.appearance_subscription.is_none() {
             self.appearance_subscription =
                 Some(cx.observe_window_appearance(window, |_this, _window, cx| cx.notify()));
+        }
+        if self.activation_subscription.is_none() {
+            self.activation_subscription =
+                Some(cx.observe_window_activation(window, |this, window, cx| {
+                    this.sync_content_focus(window, cx);
+                }));
+            self.visibility_subscription = Some(cx.observe_window_visibility(
+                window,
+                |this, _visibility, window, cx| {
+                    this.sync_content_focus(window, cx);
+                },
+            ));
+            self.sync_content_focus(window, cx);
         }
 
         let (

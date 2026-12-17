@@ -320,6 +320,12 @@ fn unlock_is_authorized(hash: Option<&str>, password: &str) -> bool {
     hash.is_some_and(|hash| lock::verify_password(hash, password))
 }
 
+/// A page may only be focused while its account window is open, shown, and the
+/// app is not locked. Everything else is background activity.
+fn effective_content_focus(requested: bool, locked: bool, hidden: bool, window_open: bool) -> bool {
+    requested && !locked && !hidden && window_open
+}
+
 fn hotkey_bindings(toggle: Shortcut, boss_key: &str, command_palette: &str) -> HotkeyBindings {
     HotkeyBindings::new(
         toggle,
@@ -1120,6 +1126,10 @@ pub struct AppModel {
     account_windows: HashMap<String, WindowHandle<AccountWindow>>,
     account_xids: HashMap<String, u32>,
     composition_xids: HashMap<String, u32>,
+    /// Desired page focus per account. GPUI window activation mirrors the real
+    /// X11 foreground state to the embedded GTK view, whose foreign GdkWindow
+    /// never receives focus events from GDK. Deduplicated before sending.
+    content_focus: HashMap<String, bool>,
     /// Restored bounds to re-apply once the window is mapped. The window
     /// manager may ignore the position requested at creation and place the
     /// window itself, which can leave the titlebar off-screen.
@@ -1254,6 +1264,7 @@ impl AppModel {
             account_windows: HashMap::new(),
             account_xids: HashMap::new(),
             composition_xids: HashMap::new(),
+            content_focus: HashMap::new(),
             pending_window_bounds: RefCell::new(HashMap::new()),
             crash_recovery: HashMap::new(),
             connection: HashMap::new(),
@@ -1474,6 +1485,24 @@ impl AppModel {
     /// global theme applies. Other windows keep using [`Self::theme`].
     pub fn set_composition_xid(&mut self, account_id: &str, xid: u32) {
         self.composition_xids.insert(account_id.to_string(), xid);
+    }
+
+    /// Mirrors whether the account's GPUI window is foregrounded to its
+    /// embedded WebKit page. Hidden, locked and closed accounts are always
+    /// unfocused so a background page neither shows activity nor marks
+    /// WhatsApp messages as read.
+    pub fn set_content_focus(&mut self, account_id: &str, focused: bool) {
+        let focused = effective_content_focus(
+            focused,
+            self.locked,
+            self.hidden_accounts.contains(account_id),
+            self.account_windows.contains_key(account_id),
+        );
+        if self.content_focus.get(account_id).copied() == Some(focused) {
+            return;
+        }
+        self.content_focus.insert(account_id.to_string(), focused);
+        self.gtk.set_content_focus(account_id, focused);
     }
 
     pub fn set_embedded_bounds(
@@ -1715,6 +1744,7 @@ impl AppModel {
                     Err(_) => {
                         self.account_windows.remove(&id);
                         self.account_xids.remove(&id);
+                        self.content_focus.remove(&id);
                     }
                 }
             }
@@ -2291,6 +2321,30 @@ impl AppModel {
                     if smoke.account_id == account_id {
                         smoke.gtk_xid = Some(xid);
                     }
+                }
+                // The GPUI window may have activated while the GTK view was
+                // still being created, losing the earlier command. Read the
+                // live state and reapply focus once the view exists.
+                let active = self
+                    .account_windows
+                    .get(&account_id)
+                    .copied()
+                    .and_then(|handle| {
+                        handle
+                            .update(cx, |_, window, _| {
+                                window.is_window_active() && window.is_visible()
+                            })
+                            .ok()
+                    })
+                    .unwrap_or(false);
+                self.set_content_focus(&account_id, active);
+                if self
+                    .content_focus
+                    .get(&account_id)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    self.gtk.set_content_focus(&account_id, true);
                 }
                 self.refresh_account_window(&account_id, cx);
             }
@@ -3272,6 +3326,7 @@ impl AppModel {
             }
             self.account_windows.remove(account_id);
             self.account_xids.remove(account_id);
+            self.content_focus.remove(account_id);
         }
         if !self.pending_accounts.insert(account_id.to_string()) {
             return;
@@ -3605,10 +3660,11 @@ impl AppModel {
     /// Returns keyboard focus to the WebKit overlay that sits above the account
     /// window. The overlay is a separate top-level X11 window, so activating the
     /// GPUI wrapper alone would leave typing in the native shell.
-    fn focus_account_content(&self, account_id: &str) {
+    fn focus_account_content(&mut self, account_id: &str) {
         if self.hidden_accounts.contains(account_id) {
             return;
         }
+        self.set_content_focus(account_id, true);
         let Some(parent) = self.account_xids.get(account_id).copied() else {
             return;
         };
@@ -3827,6 +3883,7 @@ impl AppModel {
 
     fn hide_account_window(&mut self, account_id: &str, cx: &mut Context<Self>) {
         self.hidden_accounts.insert(account_id.to_string());
+        self.set_content_focus(account_id, false);
         self.hidden_since.mark_hidden(account_id, Instant::now());
         if let Some(xid) = self.account_xids.get(account_id).copied() {
             if let Err(error) = self.x11.unmap(xid) {
@@ -3945,6 +4002,7 @@ impl AppModel {
 
         self.account_windows.remove(account_id);
         self.account_xids.remove(account_id);
+        self.content_focus.remove(account_id);
         self.crash_recovery.remove(account_id);
         self.connection.remove(account_id);
         self.active_downloads.remove(account_id);
@@ -4010,6 +4068,7 @@ impl AppModel {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
         self.account_xids.remove(account_id);
+        self.content_focus.remove(account_id);
         self.crash_recovery.remove(account_id);
         self.connection.remove(account_id);
         self.active_downloads.remove(account_id);
@@ -4460,6 +4519,7 @@ impl AppModel {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
             self.account_xids.remove(&account_id);
+            self.content_focus.remove(&account_id);
             self.crash_recovery.remove(&account_id);
             self.hidden_accounts.remove(&account_id);
             self.views.forget(&account_id);
@@ -6310,6 +6370,15 @@ mod tests {
         assert!(unlock_is_authorized(Some(&hash), "correct horse"));
         assert!(!unlock_is_authorized(Some(&hash), "wrong password"));
         assert!(!unlock_is_authorized(None, "correct horse"));
+    }
+
+    #[test]
+    fn page_focus_only_follows_an_open_visible_unlocked_window() {
+        assert!(effective_content_focus(true, false, false, true));
+        assert!(!effective_content_focus(false, false, false, true));
+        assert!(!effective_content_focus(true, true, false, true));
+        assert!(!effective_content_focus(true, false, true, true));
+        assert!(!effective_content_focus(true, false, false, false));
     }
 
     #[test]
