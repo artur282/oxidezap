@@ -89,8 +89,6 @@ WEBRTC_HOME="$DATA_BASE/oxidezap-webrtc"
 ROOT="$WEBRTC_HOME/root"
 LIB="$ROOT/usr/lib/x86_64-linux-gnu"
 DEB_DIR="$WEBRTC_HOME/debs"
-APP_CONFIG="$CONFIG_BASE/oxidezap"
-APP_CACHE="$CACHE_BASE/oxidezap"
 APP_DATA="$DATA_BASE/oxidezap"
 
 file_matches() {
@@ -116,7 +114,7 @@ release_lock() {
   fi
 }
 
-if ! mkdir -p "$WEBRTC_HOME" "$APP_CONFIG" "$APP_CACHE" "$APP_DATA" 2>/dev/null; then
+if ! mkdir -p "$WEBRTC_HOME" "$CONFIG_BASE" "$CACHE_BASE" "$APP_DATA" 2>/dev/null; then
   fallback "could not create application directories"
 fi
 
@@ -205,8 +203,8 @@ BW_ARGS=(
   --bind "$WEBKIT_LIB" "$HOST_WEBKIT"
   --bind "$JSC_LIB" "$HOST_JSC"
   --bind "$LIB/webkit2gtk-4.1" /usr/lib/x86_64-linux-gnu/webkit2gtk-4.1
-  --bind "$APP_CONFIG" "$APP_CONFIG"
-  --bind "$APP_CACHE" "$APP_CACHE"
+  --bind "$CONFIG_BASE" "$CONFIG_BASE"
+  --bind "$CACHE_BASE" "$CACHE_BASE"
   --bind "$APP_DATA" "$APP_DATA"
   --bind "$WEBRTC_HOME" "$WEBRTC_HOME"
   --bind "$SESSION_DIR" "$SESSION_DIR"
