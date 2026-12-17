@@ -12,14 +12,15 @@ use gtk::prelude::*;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 use webkit2gtk::{
-    AutoplayPolicy, DownloadExt, MediaCaptureState, NavigationPolicyDecision,
-    NavigationPolicyDecisionExt, NetworkError, NetworkProxyMode, NetworkProxySettings,
-    NotificationExt, NotificationPermissionRequest, PermissionRequest, PermissionRequestExt,
-    PolicyDecisionExt, PolicyDecisionType, PolicyError, SettingsExt, URIRequestExt, URIResponseExt,
-    UserContentInjectedFrames, UserContentManager, UserContentManagerExt,
-    UserMediaPermissionRequest, UserMediaPermissionRequestExt, UserScript, UserScriptInjectionTime,
-    UserStyleLevel, UserStyleSheet, WebContextExt, WebProcessTerminationReason, WebViewExt,
-    WebViewExtManual, WebsiteDataManagerExt, WebsitePolicies,
+    AutoplayPolicy, DownloadExt, MediaCaptureState, MemoryPressureSettings,
+    NavigationPolicyDecision, NavigationPolicyDecisionExt, NetworkError, NetworkProxyMode,
+    NetworkProxySettings, NotificationExt, NotificationPermissionRequest, PermissionRequest,
+    PermissionRequestExt, PolicyDecisionExt, PolicyDecisionType, PolicyError, SettingsExt,
+    URIRequestExt, URIResponseExt, UserContentInjectedFrames, UserContentManager,
+    UserContentManagerExt, UserMediaPermissionRequest, UserMediaPermissionRequestExt, UserScript,
+    UserScriptInjectionTime, UserStyleLevel, UserStyleSheet, WebContextExt,
+    WebProcessTerminationReason, WebViewExt, WebViewExtManual, WebsiteDataManagerExt,
+    WebsitePolicies,
 };
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{
@@ -1357,6 +1358,26 @@ fn embed_in_composition(
     Ok((container.xid, container))
 }
 
+/// Applies WebKit's own memory pressure handler before the first web process
+/// starts. The default limit is up to 3 GB per process and polls every 30 s;
+/// earlyoom can kill the process before that reacts. A smaller host-scaled
+/// limit with the default conservative/strict fractions makes WebKit release
+/// caches earlier, and kill_threshold stays 0 so WebKit never self-terminates.
+fn configured_memory_pressure_settings() -> MemoryPressureSettings {
+    let mut settings = MemoryPressureSettings::new();
+    if let Some(memory) = crate::settings::performance::host_memory() {
+        let total_ram_mb = memory.total_kb / 1024;
+        if total_ram_mb > 0 {
+            let limit = crate::settings::performance::memory_pressure_limit_mb(total_ram_mb);
+            settings.set_memory_limit(limit);
+            debug!(limit_mb = limit, "configured WebKit memory pressure limit");
+        }
+    }
+    settings.set_poll_interval(crate::settings::performance::WEBKIT_MEMORY_PRESSURE_POLL_SECONDS);
+    settings.set_kill_threshold(0.0);
+    settings
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_entry(
     account_id: &str,
@@ -1417,7 +1438,11 @@ fn create_entry(
         .base_cache_directory(cache_dir.to_string_lossy().as_ref())
         .build();
     apply_proxy(&manager, proxy);
-    let context = webkit2gtk::WebContext::with_website_data_manager(&manager);
+    let memory_pressure = configured_memory_pressure_settings();
+    let context = webkit2gtk::WebContext::builder()
+        .website_data_manager(&manager)
+        .memory_pressure_settings(&memory_pressure)
+        .build();
     apply_spell_checking(&context, writing);
     let user_content = UserContentManager::new();
     connect_connection_script(

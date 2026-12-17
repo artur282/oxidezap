@@ -30,8 +30,8 @@ use crate::lock;
 use crate::notify;
 use crate::paths::{APP_ID, Paths};
 use crate::settings::performance::{
-    POWER_POLL_INTERVAL, PerformanceCadence, PerformanceStatus, PowerState, detect_power_state,
-    effective_memory,
+    MEMORY_PRESSURE_CHECK_INTERVAL, POWER_POLL_INTERVAL, PerformanceCadence, PerformanceStatus,
+    PowerState, detect_power_state, effective_memory, system_memory_is_critically_low,
 };
 use crate::settings::storage::{self, StorageOperation, StorageSnapshot};
 use crate::settings::{
@@ -1194,6 +1194,8 @@ pub struct AppModel {
     /// Performance policy last pushed to the GTK/WebKit thread.
     performance: PerformanceStatus,
     last_memory_sweep: Instant,
+    /// Last host-memory check for the emergency release of hidden accounts.
+    last_memory_pressure_check: Instant,
     last_notifications: Vec<(String, Instant)>,
     lock_events: Receiver<SystemLockEvent>,
     errors: ErrorLog,
@@ -1315,6 +1317,7 @@ impl AppModel {
             power,
             performance,
             last_memory_sweep: Instant::now(),
+            last_memory_pressure_check: Instant::now(),
             last_notifications: Vec::new(),
             lock_events: lock_event_rx,
             errors: ErrorLog::default(),
@@ -1709,6 +1712,23 @@ impl AppModel {
         if memory_sweep_due(self.last_memory_sweep, Instant::now(), cadence.memory_sweep) {
             self.last_memory_sweep = Instant::now();
             self.suspend_idle_accounts(false, cx);
+        }
+
+        if self.last_memory_pressure_check.elapsed() >= MEMORY_PRESSURE_CHECK_INTERVAL {
+            self.last_memory_pressure_check = Instant::now();
+            if system_memory_is_critically_low() {
+                // System available memory is below the emergency threshold and
+                // earlyoom is about to pick a process. Releasing hidden idle
+                // accounts frees their web processes even when low-memory mode
+                // is off; all of the sweep's safety guards stay in force.
+                let released = self.suspend_idle_accounts(true, cx);
+                if released > 0 {
+                    info!(
+                        released,
+                        "released hidden accounts under system memory pressure"
+                    );
+                }
+            }
         }
 
         if self.settings.lock.enabled

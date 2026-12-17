@@ -28,6 +28,82 @@ pub const POWER_POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// simply means "unknown", which resolves to normal performance.
 pub const POWER_SUPPLY_ROOT: &str = "/sys/class/power_supply";
 
+/// Bounds for the per-account WebKit web process memory pressure limit. The
+/// default WebKit limit is up to 3 GB on a large host; capping it makes the
+/// process release caches while earlyoom still sees free memory.
+const MIN_WEBKIT_MEMORY_LIMIT_MB: u32 = 512;
+const MAX_WEBKIT_MEMORY_LIMIT_MB: u32 = 1536;
+
+/// Below this percentage of available host memory the app proactively
+/// releases hidden accounts, leaving headroom above earlyoom's default 8%.
+const LOW_MEMORY_EMERGENCY_PERCENT: u64 = 12;
+
+/// How often the emergency hidden-account sweep checks host memory.
+pub const MEMORY_PRESSURE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// WebKit polls each web process's footprint every 5 s instead of its 30 s
+/// default so heavy pages are relieved before the system OOM killer reacts.
+pub(crate) const WEBKIT_MEMORY_PRESSURE_POLL_SECONDS: f64 = 5.0;
+
+/// Snapshot of the two /proc/meminfo fields the memory guard uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HostMemory {
+    pub total_kb: u64,
+    pub available_kb: u64,
+}
+
+/// Per-WebKit-process memory limit derived from total host RAM. One account
+/// runs in its own web process, so on a large host the default 3 GB cap lets
+/// several processes push the system into earlyoom. A twelfth of host RAM,
+/// bounded between 512 MB and 1536 MB, keeps the conservative/strict policy
+/// active without starving normal WhatsApp Web use.
+pub(crate) fn memory_pressure_limit_mb(total_ram_mb: u64) -> u32 {
+    (total_ram_mb / 12).clamp(
+        MIN_WEBKIT_MEMORY_LIMIT_MB as u64,
+        MAX_WEBKIT_MEMORY_LIMIT_MB as u64,
+    ) as u32
+}
+
+/// Parses MemTotal and MemAvailable from the Linux /proc/meminfo format.
+/// Other lines and malformed values are ignored; missing either field returns
+/// `None` so callers can fall back to WebKit's own defaults.
+pub(crate) fn host_memory_from_meminfo(contents: &str) -> Option<HostMemory> {
+    fn value_kb(contents: &str, key: &str) -> Option<u64> {
+        contents.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.trim() != key {
+                return None;
+            }
+            value.split_whitespace().next()?.parse::<u64>().ok()
+        })
+    }
+    Some(HostMemory {
+        total_kb: value_kb(contents, "MemTotal")?,
+        available_kb: value_kb(contents, "MemAvailable")?,
+    })
+}
+
+/// Reads host memory information from /proc/meminfo. Best effort: containers
+/// or restricted hosts without the file simply skip the extra protection.
+pub(crate) fn host_memory() -> Option<HostMemory> {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|contents| host_memory_from_meminfo(&contents))
+}
+
+/// True when available memory is strictly below 12% of total memory. Zero or
+/// unknown totals never trigger the emergency sweep.
+pub(crate) fn memory_is_critically_low(available_kb: u64, total_kb: u64) -> bool {
+    total_kb > 0
+        && available_kb.saturating_mul(100) < total_kb.saturating_mul(LOW_MEMORY_EMERGENCY_PERCENT)
+}
+
+/// Reads the live /proc/meminfo snapshot and applies the emergency threshold.
+pub(crate) fn system_memory_is_critically_low() -> bool {
+    host_memory()
+        .is_some_and(|memory| memory_is_critically_low(memory.available_kb, memory.total_kb))
+}
+
 /// User selection persisted in `settings.json` under `performance.mode`.
 ///
 /// `Normal` is the default so upgrading from a build without this feature
@@ -633,5 +709,38 @@ mod tests {
         assert_eq!(detect_power_state_in(&root), PowerState::OnAc);
 
         std::fs::remove_dir_all(&root).expect("clean up the temporary power supply");
+    }
+
+    #[test]
+    fn webkit_memory_limit_scales_with_host_ram() {
+        assert_eq!(memory_pressure_limit_mb(0), 512);
+        assert_eq!(memory_pressure_limit_mb(4096), 512);
+        assert_eq!(memory_pressure_limit_mb(8192), 682);
+        assert_eq!(memory_pressure_limit_mb(15660), 1305);
+        assert_eq!(memory_pressure_limit_mb(65536), 1536);
+    }
+
+    #[test]
+    fn parses_host_memory_from_proc_meminfo() {
+        let parsed = host_memory_from_meminfo(
+            "MemTotal:       15293 kB\nMemFree:         100 kB\nMemAvailable:    6100 kB\n",
+        )
+        .expect("meminfo parses");
+        assert_eq!(
+            parsed,
+            HostMemory {
+                total_kb: 15293,
+                available_kb: 6100,
+            }
+        );
+        assert!(host_memory_from_meminfo("MemTotal: 100 kB\n").is_none());
+    }
+
+    #[test]
+    fn emergency_memory_threshold_is_strictly_below_twelve_percent() {
+        assert!(memory_is_critically_low(119, 1000));
+        assert!(!memory_is_critically_low(120, 1000));
+        assert!(!memory_is_critically_low(0, 0));
+        assert!(!memory_is_critically_low(10, 0));
     }
 }
