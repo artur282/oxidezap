@@ -12,14 +12,14 @@ use gtk::prelude::*;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 use webkit2gtk::{
-    DownloadExt, MediaCaptureState, NavigationPolicyDecision, NavigationPolicyDecisionExt,
-    NetworkError, NetworkProxyMode, NetworkProxySettings, NotificationExt,
-    NotificationPermissionRequest, PermissionRequest, PermissionRequestExt, PolicyDecisionExt,
-    PolicyDecisionType, PolicyError, SettingsExt, URIRequestExt, URIResponseExt,
+    AutoplayPolicy, DownloadExt, MediaCaptureState, NavigationPolicyDecision,
+    NavigationPolicyDecisionExt, NetworkError, NetworkProxyMode, NetworkProxySettings,
+    NotificationExt, NotificationPermissionRequest, PermissionRequest, PermissionRequestExt,
+    PolicyDecisionExt, PolicyDecisionType, PolicyError, SettingsExt, URIRequestExt, URIResponseExt,
     UserContentInjectedFrames, UserContentManager, UserContentManagerExt,
     UserMediaPermissionRequest, UserMediaPermissionRequestExt, UserScript, UserScriptInjectionTime,
     UserStyleLevel, UserStyleSheet, WebContextExt, WebProcessTerminationReason, WebViewExt,
-    WebViewExtManual, WebsiteDataManagerExt,
+    WebViewExtManual, WebsiteDataManagerExt, WebsitePolicies,
 };
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{
@@ -2938,6 +2938,23 @@ fn apply_spell_checking(context: &webkit2gtk::WebContext, writing: &WritingSetti
     context.set_spell_checking_languages(&languages);
 }
 
+/// WebKitGTK's default website autoplay policy is `AllowWithoutSound`, which
+/// requires a transient user gesture for every unmuted media element. WhatsApp
+/// Web fetches, decrypts, and attaches voice notes and videos asynchronously
+/// before calling `play()`, so that gesture has already expired and media can
+/// stay silent or paused. Allowing playback lets those elements start once
+/// their blob is ready; WhatsApp itself still requires the user to open a video
+/// or voice note.
+fn navigation_autoplay_policy() -> AutoplayPolicy {
+    AutoplayPolicy::Allow
+}
+
+fn navigation_website_policies() -> WebsitePolicies {
+    WebsitePolicies::builder()
+        .autoplay(navigation_autoplay_policy())
+        .build()
+}
+
 fn connect_webview_signals(
     webview: &webkit2gtk::WebView,
     account_id: &str,
@@ -3101,12 +3118,14 @@ fn connect_webview_signals(
         }
         if links::is_internal_url(&uri) {
             debug!(%uri, "allowed an internal WhatsApp navigation");
-            decision.use_();
+            let policies = navigation_website_policies();
+            decision.use_with_policies(&policies);
             return true;
         }
         match links::classify(&uri) {
             LinkAction::Allow => {
-                decision.use_();
+                let policies = navigation_website_policies();
+                decision.use_with_policies(&policies);
                 true
             }
             LinkAction::External(url) => {
@@ -5228,6 +5247,14 @@ mod tests {
         assert!(media_script(true).contains("var DEFAULT_ENABLED = true;"));
         assert!(media_script(false).contains("var DEFAULT_ENABLED = false;"));
         assert!(!media_script(true).contains(MEDIA_ENABLED_PLACEHOLDER));
+    }
+
+    #[test]
+    fn whatsapp_navigations_allow_unmuted_media_without_a_transient_gesture() {
+        assert_eq!(
+            navigation_autoplay_policy(),
+            webkit2gtk::AutoplayPolicy::Allow
+        );
     }
 
     #[test]
