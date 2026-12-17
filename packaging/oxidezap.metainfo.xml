@@ -30,6 +30,14 @@
     <binary>oxidezap</binary>
   </provides>
   <releases>
+    <release version="0.1.9" date="2026-12-17">
+      <description>
+        <p>Embedded WhatsApp Web pages now report window focus so messages are
+        marked as read when viewed, and unmuted media such as voice notes and
+        videos can start without a transient user gesture. The embedded page
+        drops focus when the window is hidden, locked, or closed.</p>
+      </description>
+    </release>
     <release version="0.1.8" date="2026-12-06">
       <description>
         <p>Settings &gt; About gains an opt-in automatic update. When it is
