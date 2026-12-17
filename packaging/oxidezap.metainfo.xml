@@ -30,6 +30,18 @@
     <binary>oxidezap</binary>
   </provides>
   <releases>
+    <release version="0.1.10" date="2026-12-17">
+      <description>
+        <p>The installed launcher now provisions a verified WebKitGTK 2.48.1
+        runtime with WebRTC and the gstreamer1.0-nice ICE plugin and runs
+        OxideZap inside bubblewrap, so WhatsApp voice and video calls work from
+        the normal desktop and terminal launch with a safe fallback to system
+        WebKitGTK. WebKit web processes also get a host-scaled memory pressure
+        limit and hidden idle accounts are released automatically when system
+        available memory falls critically low, reducing earlyoom crashes while
+        preserving bounded crash recovery.</p>
+      </description>
+    </release>
     <release version="0.1.9" date="2026-12-17">
       <description>
         <p>Embedded WhatsApp Web pages now report window focus so messages are

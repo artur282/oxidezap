@@ -24,7 +24,7 @@ OxideZap is an open-source **WhatsApp Web desktop client for Linux**. It gives W
 
 The native shell is written in **Rust** and rendered with **[GPUI](https://gpui.rs)**, the GPU-accelerated UI framework behind [Zed](https://zed.dev). The WhatsApp Web page itself runs in **WebKitGTK**, the web engine already shipped by most Linux distributions. There is no Electron, no bundled Chromium, and no Node.js runtime. OxideZap can also create and send sound stickers from a video, GIF or image directly in WhatsApp Web.
 
-OxideZap is early-stage software. Version 0.1.9 implements the features described below, but the project is still young and Linux with X11 or XWayland is the only supported platform.
+OxideZap is early-stage software. Version 0.1.10 implements the features described below, but the project is still young and Linux with X11 or XWayland is the only supported platform.
 
 ## Why GPUI?
 
@@ -115,7 +115,7 @@ WhatsApp Web enables calling only when the browser exposes `RTCPeerConnection`, 
 `install.sh` installs the raw binary as `~/.local/bin/oxidezap-bin` and a launcher as `~/.local/bin/oxidezap` (the desktop entry also uses it). On launch the launcher downloads three pinned packages into `${XDG_DATA_HOME:-~/.local/share}/oxidezap-webrtc`, verifies their SHA-256 checksums, extracts them, and runs OxideZap inside bubblewrap with:
 - WebKitGTK 2.48.1 (`libwebkit2gtk-4.1-0` and `libjavascriptcoregtk-4.1-0`) from the `ppa:escalion/ppa-webkit2gtk-experimental` archive, including its `webkit2gtk-4.1` injected-bundle/process directory;
 - the `gstreamer1.0-nice` ICE plugin (`libgstnice.so`), without which `createOffer()` fails with `libnice elements are not available`;
-- `GST_PLUGIN_PATH`, `GST_REGISTRY`, `JSC_useSharedArrayBuffer=true`, the X11 socket, private `/tmp`, host `/dev`, and writable app config/cache/data, session runtime, WebRTC cache and install directories.
+- `GST_PLUGIN_PATH`, `GST_REGISTRY`, `JSC_useSharedArrayBuffer=true`, the X11 socket, private `/tmp`, host `/dev`, and writable user config/cache directories plus app data, session runtime, WebRTC cache and install directories.
 
 The first launch needs `bwrap`, `curl`, `dpkg-deb`, `sha256sum` and network access. No system package is installed or replaced. If a tool, download, checksum or extraction fails, the launcher falls back to the system WebKitGTK binary so OxideZap still starts; `OXIDEZAP_DISABLE_WEBRTC_RUNTIME=1` forces that fallback, and `OXIDEZAP_WEBRTC_QUIET=1` silences its stderr notice. Existing instances keep the WebKit build they started with: quit a running OxideZap before launching the installed wrapper so it uses the WebRTC runtime. From a source checkout, `./scripts/oxidezap-webrtc.sh` uses the same runtime (set `OXIDEZAP_BIN` if needed).
 
@@ -208,7 +208,7 @@ update-desktop-database ~/.local/share/applications
 Each release publishes `oxidezap-vVERSION-x86_64.flatpak`. The bundle targets the GNOME 51 runtime and exports the desktop entry, icon, AppStream metadata, and the `whatsapp://` handler.
 
 ```bash
-flatpak install --user ./oxidezap-v0.1.9-x86_64.flatpak
+flatpak install --user ./oxidezap-v0.1.10-x86_64.flatpak
 # If the desktop did not register the handler automatically:
 xdg-mime default io.github.artur282.OxideZap.desktop x-scheme-handler/whatsapp
 flatpak run io.github.artur282.OxideZap
@@ -249,10 +249,10 @@ Each release publishes `oxidezap-vVERSION-x86_64.AppImage`. It bundles the Oxide
 On top of the [system requirements](#requirements), the AppImage needs glibc 2.39 or newer (it is built on Ubuntu 24.04) and FUSE support to mount it: a `/dev/fuse` device and a setuid `fusermount`/`fusermount3` helper (`fuse3` on Ubuntu 24.04). The pinned static runtime does not need `libfuse2`. Without FUSE, use the runtime's extract-and-run flag:
 
 ```bash
-chmod +x oxidezap-v0.1.9-x86_64.AppImage
-./oxidezap-v0.1.9-x86_64.AppImage
+chmod +x oxidezap-v0.1.10-x86_64.AppImage
+./oxidezap-v0.1.10-x86_64.AppImage
 # or, without FUSE:
-./oxidezap-v0.1.9-x86_64.AppImage --appimage-extract-and-run
+./oxidezap-v0.1.10-x86_64.AppImage --appimage-extract-and-run
 ```
 
 `AppRun` checks the dynamic linker before starting and prints the package names to install when WebKitGTK, GTK 3, or another required library is missing. To integrate the AppImage with the desktop and the `whatsapp://` handler, use AppImageLauncher or extract the desktop entry and icon with `--appimage-extract` and install them manually. There is no uninstall step: remove the AppImage file. Settings and accounts remain in the native paths under `~/.config/oxidezap/` and `~/.local/share/oxidezap/`.
@@ -365,7 +365,7 @@ Every action is forwarded to the running instance over the local single-instance
 `--status` prints stable `key: value` lines:
 
 ```text
-version: 0.1.9
+version: 0.1.10
 running: true
 accounts: 2
 active_account: 8a4e...
@@ -687,6 +687,7 @@ CI validates the Flatpak manifest, desktop entries, AppStream metadata, and shel
 - [x] v0.1.7: WebKit embedded through GPUI window composition by default, restored windows kept on an available monitor, HiDPI sizing, and command-palette focus
 - [x] v0.1.8: opt-in automatic updates that download the release, verify its SHA-256, and install it; the new version starts on the next launch
 - [x] v0.1.9: embedded WhatsApp Web pages report focus for read receipts, and voice notes and videos start without a transient gesture
+- [x] v0.1.10: automatic verified WebKitGTK WebRTC runtime for calls, host-scaled WebKit memory pressure limits, and emergency hidden-account release under low RAM
 - [x] Distribution packaging: Flatpak and AppImage artifacts
 - [ ] Native Wayland support without XWayland
 - [ ] Flathub publication and aarch64 packaging artifacts
