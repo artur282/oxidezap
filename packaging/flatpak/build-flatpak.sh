@@ -25,8 +25,9 @@ Environment:
   INSTALL_DEPS_FROM_FLATHUB     Set to 1 to let flatpak-builder install the
                                 GNOME runtime and Rust SDK extension from Flathub
 
-The build downloads the Cargo dependencies pinned in Cargo.lock. It needs the
-Flathub remote and the org.gnome.Sdk//51 runtime:
+The build uses the Cargo sources vendored from Cargo.lock in
+cargo-sources.json and runs Cargo offline, so it needs no network access during
+the build. It needs the Flathub remote and the org.gnome.Sdk//51 runtime:
 
   flatpak remote-add --user --if-not-exists flathub \\
     https://flathub.org/repo/flathub.flatpakrepo
