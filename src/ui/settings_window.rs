@@ -4233,7 +4233,7 @@ impl SettingsWindow {
                             .text_size(theme.font_px(12.))
                             .text_color(theme.text_muted)
                             .child(t!(
-                                "OxideZap downloads the release and checks its SHA-256 checksum before replacing the executable."
+                                "OxideZap downloads the release, verifies its signed SHA-256 checksum, and then replaces the executable."
                             )),
                     )
                     .into_any_element(),
@@ -4544,7 +4544,7 @@ impl SettingsWindow {
                         style.child(toggle_row(
                             "automatic-updates",
                             t!("Update automatically"),
-                            t!("Download new releases in the background, verify their SHA-256 checksum, and install them. The new version starts the next time OxideZap opens; restart from this page when you are ready."),
+                            t!("Download new releases in the background, verify their signed SHA-256 checksum, and install them. The new version starts the next time OxideZap opens; restart from this page when you are ready."),
                             settings.auto_update,
                             theme,
                             cx.listener(|this, _event, _window, cx| {
@@ -4620,6 +4620,9 @@ fn install_failure_message(reason: InstallFailure) -> &'static str {
         }
         InstallFailure::Checksum => {
             t!("The checksum did not match, so the download was discarded.")
+        }
+        InstallFailure::Signature => {
+            t!("The release signature is missing or invalid, so the download was discarded.")
         }
         InstallFailure::Extract => t!("The downloaded archive could not be read."),
         InstallFailure::WriteDenied => {

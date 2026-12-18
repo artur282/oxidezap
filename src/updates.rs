@@ -21,6 +21,10 @@ pub const USER_AGENT: &str = concat!("OxideZap/", env!("CARGO_PKG_VERSION"));
 const RELEASE_URL_PREFIX: &str = "https://github.com/artur282/oxidezap/releases/";
 const RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/artur282/oxidezap/releases/download/";
 const CHECKSUMS_ASSET: &str = "SHA256SUMS";
+const CHECKSUMS_SIGNATURE_ASSET: &str = "SHA256SUMS.minisig";
+/// Base64 minisign public key pinned for release `SHA256SUMS.minisig`. The
+/// matching secret key is provisioned only as a GitHub Actions secret.
+const MINISIGN_PUBLIC_KEY: &str = "RWTHtKV8BNJ3iIyY8mDsP8UYEC0E4cvep6H/yKqRjCv1FGMWmxxIZWd/";
 /// Only x86_64 release assets are published.
 const UPDATE_ARCH: &str = "x86_64";
 const APPIMAGE_ASSET_SUFFIX: &str = "-x86_64.AppImage";
@@ -95,6 +99,8 @@ pub enum InstallFailure {
     NoAsset,
     Download,
     Checksum,
+    /// The release checksum signature is missing or invalid.
+    Signature,
     Extract,
     /// The folder that holds the executable is not writable.
     WriteDenied,
@@ -729,6 +735,7 @@ struct InstallPlan {
     asset_name: String,
     asset_url: String,
     checksums_url: String,
+    signature_url: String,
 }
 
 fn plan_install(
@@ -747,6 +754,7 @@ fn plan_install(
     Ok(InstallPlan {
         asset_url: format!("{RELEASE_DOWNLOAD_PREFIX}{tag}/{asset_name}"),
         checksums_url: format!("{RELEASE_DOWNLOAD_PREFIX}{tag}/{CHECKSUMS_ASSET}"),
+        signature_url: format!("{RELEASE_DOWNLOAD_PREFIX}{tag}/{CHECKSUMS_SIGNATURE_ASSET}"),
         target,
         asset_name,
     })
@@ -764,7 +772,8 @@ fn valid_release_tag(tag: &str) -> bool {
 }
 
 /// Downloads, verifies, and installs the release. Nothing on disk is touched
-/// before the checksum matches, and the old executable survives every failure.
+/// before the signature and checksum match, and the old executable survives
+/// every failure.
 fn install_release(
     tag: &str,
     cache_directory: &Path,
@@ -778,19 +787,24 @@ fn install_release(
     let work = cache_directory.join("updates");
     crate::paths::create_private_dir(&work).map_err(|_| InstallFailure::Download)?;
     let result = run_install(&plan, &work);
-    // The archive and the index are large and single-use.
+    // The archive, the checksum list and its signature are single-use.
     let _ = fs::remove_file(work.join(&plan.asset_name));
     let _ = fs::remove_file(work.join(CHECKSUMS_ASSET));
+    let _ = fs::remove_file(work.join(CHECKSUMS_SIGNATURE_ASSET));
     result
 }
 
 fn run_install(plan: &InstallPlan, work: &Path) -> Result<(), InstallFailure> {
     let checksums_path = work.join(CHECKSUMS_ASSET);
+    let signature_path = work.join(CHECKSUMS_SIGNATURE_ASSET);
     download(&plan.checksums_url, &checksums_path)?;
+    download_signature(&plan.signature_url, &signature_path)?;
     let data = fs::read(&checksums_path).map_err(|_| InstallFailure::Download)?;
     if data.len() > MAX_RESPONSE_BYTES {
         return Err(InstallFailure::NoAsset);
     }
+    let signature = fs::read(&signature_path).map_err(|_| InstallFailure::Signature)?;
+    verify_checksums_signature(&data, &signature)?;
     let checksums = parse_checksums(&data);
     let expected =
         expected_checksum(&checksums, &plan.asset_name).ok_or(InstallFailure::NoAsset)?;
@@ -816,6 +830,31 @@ fn run_install(plan: &InstallPlan, work: &Path) -> Result<(), InstallFailure> {
             extract_binary_to_executable(&asset_path, stem, path)
         }
     }
+}
+
+/// Verifies the downloaded `SHA256SUMS` bytes against the pinned release
+/// minisign public key. Missing, oversized, malformed or invalid signatures
+/// fail closed before any checksum is trusted.
+fn verify_checksums_signature(data: &[u8], signature: &[u8]) -> Result<(), InstallFailure> {
+    verify_minisign_signature(data, signature, MINISIGN_PUBLIC_KEY)
+}
+
+fn verify_minisign_signature(
+    data: &[u8],
+    signature: &[u8],
+    public_key_base64: &str,
+) -> Result<(), InstallFailure> {
+    if signature.is_empty() || signature.len() > MAX_RESPONSE_BYTES {
+        return Err(InstallFailure::Signature);
+    }
+    let signature = std::str::from_utf8(signature).map_err(|_| InstallFailure::Signature)?;
+    let signature =
+        minisign_verify::Signature::decode(signature).map_err(|_| InstallFailure::Signature)?;
+    let public_key = minisign_verify::PublicKey::from_base64(public_key_base64)
+        .map_err(|_| InstallFailure::Signature)?;
+    public_key
+        .verify(data, &signature, false)
+        .map_err(|_| InstallFailure::Signature)
 }
 
 /// Parses the GNU `sha256sum` listing published with every release. Malformed
@@ -1002,6 +1041,27 @@ fn directory_is_writable(directory: &Path) -> bool {
 /// Downloads one release file over HTTPS with the desktop's `curl`, falling
 /// back to `wget`. Neither is allowed to redirect to plain HTTP.
 fn download(url: &str, destination: &Path) -> Result<(), InstallFailure> {
+    download_capped(url, destination, MAX_ASSET_BYTES, InstallFailure::Download)
+}
+
+/// Downloads the detached `SHA256SUMS.minisig`. The file on disk is capped at
+/// `MAX_RESPONSE_BYTES`; a failed transfer stays a download error, while an
+/// empty or oversized body is rejected as an invalid signature.
+fn download_signature(url: &str, destination: &Path) -> Result<(), InstallFailure> {
+    download_capped(
+        url,
+        destination,
+        MAX_RESPONSE_BYTES as u64,
+        InstallFailure::Signature,
+    )
+}
+
+fn download_capped(
+    url: &str,
+    destination: &Path,
+    max_bytes: u64,
+    size_failure: InstallFailure,
+) -> Result<(), InstallFailure> {
     let directory = destination.parent().ok_or(InstallFailure::Download)?;
     crate::paths::create_private_dir(directory).map_err(|_| InstallFailure::Download)?;
     let mut partial = destination.as_os_str().to_owned();
@@ -1018,9 +1078,9 @@ fn download(url: &str, destination: &Path) -> Result<(), InstallFailure> {
     let size = fs::metadata(&partial)
         .map(|metadata| metadata.len())
         .unwrap_or(0);
-    if size == 0 || size > MAX_ASSET_BYTES {
+    if size == 0 || size > max_bytes {
         let _ = fs::remove_file(&partial);
-        return Err(InstallFailure::Download);
+        return Err(size_failure);
     }
     fs::rename(&partial, destination).map_err(|_| InstallFailure::Download)
 }
@@ -1441,6 +1501,10 @@ mod tests {
             plan.checksums_url,
             "https://github.com/artur282/oxidezap/releases/download/v0.2.0/SHA256SUMS"
         );
+        assert_eq!(
+            plan.signature_url,
+            "https://github.com/artur282/oxidezap/releases/download/v0.2.0/SHA256SUMS.minisig"
+        );
         assert!(matches!(plan.target, UpdateTarget::AppImage { .. }));
 
         let binary = plan_install("v0.2.0", &environment()).expect("a plan");
@@ -1645,5 +1709,102 @@ mod tests {
         let mut output = Vec::new();
         assert!(copy_bounded(&mut input, &mut output, 9).is_err());
         assert!(output.len() <= 9);
+    }
+
+    const TEST_MINISIGN_PUBLIC_KEY: &str =
+        "RWS1kELJ18SCenartYhMHgEOR0yCtnV7gennkB4wbMRUvGsKL9xo/oW5";
+    const TEST_CHECKSUMS_DATA: &[u8] = b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  oxidezap-v1.0.0-x86_64-linux.tar.gz\n";
+    const TEST_CHECKSUMS_SIGNATURE: &str = concat!(
+        "untrusted comment: signature from minisign secret key\n",
+        "RUS1kELJ18SCep1fXpt4lXfB1zqcbT4GCGlDBk/Mc9aQY+Cq0OHGvnugpGnhaHXKGbzM3vfxsyhWuFzrU4PxL41Zcap9Me5g7gc=\n",
+        "trusted comment: timestamp:1797619639\tfile:sample.txt\thashed\n",
+        "5Xtx/D/jOr+5Ka/BON6+kJaRhsQY414eEIWIoM45yEtMDWIdws4RecEXrJ5Tvllo/d+5VEfPPYSLTxGaYFISAQ==\n"
+    );
+
+    #[test]
+    fn a_valid_release_signature_verifies() {
+        assert_eq!(
+            verify_minisign_signature(
+                TEST_CHECKSUMS_DATA,
+                TEST_CHECKSUMS_SIGNATURE.as_bytes(),
+                TEST_MINISIGN_PUBLIC_KEY,
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn tampered_checksums_do_not_verify() {
+        let tampered = b"0000000000000000000000000000000000000000000000000000000000000000  oxidezap-v1.0.0-x86_64-linux.tar.gz\n";
+        assert_eq!(
+            verify_minisign_signature(
+                tampered,
+                TEST_CHECKSUMS_SIGNATURE.as_bytes(),
+                TEST_MINISIGN_PUBLIC_KEY,
+            ),
+            Err(InstallFailure::Signature)
+        );
+
+        let mut extended = TEST_CHECKSUMS_DATA.to_vec();
+        extended.extend_from_slice(b"extra line\n");
+        assert_eq!(
+            verify_minisign_signature(
+                &extended,
+                TEST_CHECKSUMS_SIGNATURE.as_bytes(),
+                TEST_MINISIGN_PUBLIC_KEY,
+            ),
+            Err(InstallFailure::Signature)
+        );
+    }
+
+    #[test]
+    fn a_signature_from_another_key_does_not_verify() {
+        let other_key = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+        assert_eq!(
+            verify_minisign_signature(
+                TEST_CHECKSUMS_DATA,
+                TEST_CHECKSUMS_SIGNATURE.as_bytes(),
+                other_key,
+            ),
+            Err(InstallFailure::Signature)
+        );
+    }
+
+    #[test]
+    fn malformed_signatures_do_not_verify() {
+        let truncated = TEST_CHECKSUMS_SIGNATURE
+            .lines()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let invalid_utf8 = [0xff, 0xfe, 0xfd];
+        for signature in [
+            b"not a signature".as_slice(),
+            truncated.as_bytes(),
+            invalid_utf8.as_slice(),
+        ] {
+            assert_eq!(
+                verify_minisign_signature(TEST_CHECKSUMS_DATA, signature, TEST_MINISIGN_PUBLIC_KEY,),
+                Err(InstallFailure::Signature)
+            );
+        }
+    }
+
+    #[test]
+    fn missing_empty_or_oversized_signatures_are_rejected() {
+        assert_eq!(
+            verify_minisign_signature(TEST_CHECKSUMS_DATA, b"", TEST_MINISIGN_PUBLIC_KEY),
+            Err(InstallFailure::Signature)
+        );
+        let oversized = vec![b'a'; MAX_RESPONSE_BYTES + 1];
+        assert_eq!(
+            verify_minisign_signature(TEST_CHECKSUMS_DATA, &oversized, TEST_MINISIGN_PUBLIC_KEY),
+            Err(InstallFailure::Signature)
+        );
+    }
+
+    #[test]
+    fn the_embedded_release_public_key_decodes() {
+        assert!(minisign_verify::PublicKey::from_base64(MINISIGN_PUBLIC_KEY).is_ok());
     }
 }

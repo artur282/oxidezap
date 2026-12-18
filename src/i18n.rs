@@ -1919,8 +1919,8 @@ const SPANISH_KEYS: &[(&str, &str)] = &[
         "Las actualizaciones automáticas no están disponibles en esta instalación.",
     ),
     (
-        "Download new releases in the background, verify their SHA-256 checksum, and install them. The new version starts the next time OxideZap opens; restart from this page when you are ready.",
-        "Descarga las versiones nuevas en segundo plano, verifica su checksum SHA-256 y las instala. La versión nueva se inicia la próxima vez que abras OxideZap; reinicia desde esta página cuando quieras.",
+        "Download new releases in the background, verify their signed SHA-256 checksum, and install them. The new version starts the next time OxideZap opens; restart from this page when you are ready.",
+        "Descarga las versiones nuevas en segundo plano, verifica su checksum SHA-256 firmado y las instala. La versión nueva se inicia la próxima vez que abras OxideZap; reinicia desde esta página cuando quieras.",
     ),
     (
         "Flatpak updates come from the bundle or remote that installed OxideZap.",
@@ -1935,18 +1935,22 @@ const SPANISH_KEYS: &[(&str, &str)] = &[
         "OxideZap no puede escribir en la carpeta que contiene su ejecutable.",
     ),
     (
-        "OxideZap downloads the release and checks its SHA-256 checksum before replacing the executable.",
-        "OxideZap descarga la versión y comprueba su checksum SHA-256 antes de reemplazar el ejecutable.",
+        "OxideZap downloads the release, verifies its signed SHA-256 checksum, and then replaces the executable.",
+        "OxideZap descarga la versión, verifica su checksum SHA-256 firmado y luego reemplaza el ejecutable.",
     ),
     (
         "OxideZap needs WebKitGTK {minimum} or newer. This system has {version}; WhatsApp Web may not load or the QR login may hang.",
         "OxideZap necesita WebKitGTK {minimum} o posterior. Este sistema tiene {version}; WhatsApp Web puede no cargar o el inicio de sesión por QR puede colgarse.",
     ),
-    ("Unsupported WebKitGTK version", "Versión de WebKitGTK no compatible"),
+    (
+        "The release signature is missing or invalid, so the download was discarded.",
+        "La firma de la versión falta o no es válida, así que la descarga se descartó.",
+    ),
     (
         "Too many incorrect attempts. Try again in {seconds} s.",
         "Demasiados intentos incorrectos. Vuelve a intentar en {seconds} s.",
     ),
+    ("Unsupported WebKitGTK version", "Versión de WebKitGTK no compatible"),
     ("Restart now", "Reiniciar ahora"),
     ("Retry install", "Reintentar instalación"),
     (
@@ -3317,9 +3321,9 @@ fn spanish_translation(key: &str) -> Option<&'static str> {
         "Automatic updates are not available in this installation." => {
             Some("Las actualizaciones automáticas no están disponibles en esta instalación.")
         }
-        "Download new releases in the background, verify their SHA-256 checksum, and install them. The new version starts the next time OxideZap opens; restart from this page when you are ready." => {
+        "Download new releases in the background, verify their signed SHA-256 checksum, and install them. The new version starts the next time OxideZap opens; restart from this page when you are ready." => {
             Some(
-                "Descarga las versiones nuevas en segundo plano, verifica su checksum SHA-256 y las instala. La versión nueva se inicia la próxima vez que abras OxideZap; reinicia desde esta página cuando quieras.",
+                "Descarga las versiones nuevas en segundo plano, verifica su checksum SHA-256 firmado y las instala. La versión nueva se inicia la próxima vez que abras OxideZap; reinicia desde esta página cuando quieras.",
             )
         }
         "Flatpak updates come from the bundle or remote that installed OxideZap." => Some(
@@ -3329,9 +3333,9 @@ fn spanish_translation(key: &str) -> Option<&'static str> {
         "OxideZap cannot write to the folder that holds its executable." => {
             Some("OxideZap no puede escribir en la carpeta que contiene su ejecutable.")
         }
-        "OxideZap downloads the release and checks its SHA-256 checksum before replacing the executable." => {
+        "OxideZap downloads the release, verifies its signed SHA-256 checksum, and then replaces the executable." => {
             Some(
-                "OxideZap descarga la versión y comprueba su checksum SHA-256 antes de reemplazar el ejecutable.",
+                "OxideZap descarga la versión, verifica su checksum SHA-256 firmado y luego reemplaza el ejecutable.",
             )
         }
         "OxideZap needs WebKitGTK {minimum} or newer. This system has {version}; WhatsApp Web may not load or the QR login may hang." => {
@@ -3339,10 +3343,13 @@ fn spanish_translation(key: &str) -> Option<&'static str> {
                 "OxideZap necesita WebKitGTK {minimum} o posterior. Este sistema tiene {version}; WhatsApp Web puede no cargar o el inicio de sesión por QR puede colgarse.",
             )
         }
-        "Unsupported WebKitGTK version" => Some("Versión de WebKitGTK no compatible"),
+        "The release signature is missing or invalid, so the download was discarded." => {
+            Some("La firma de la versión falta o no es válida, así que la descarga se descartó.")
+        }
         "Too many incorrect attempts. Try again in {seconds} s." => {
             Some("Demasiados intentos incorrectos. Vuelve a intentar en {seconds} s.")
         }
+        "Unsupported WebKitGTK version" => Some("Versión de WebKitGTK no compatible"),
         "Restart now" => Some("Reiniciar ahora"),
         "Retry install" => Some("Reintentar instalación"),
         "The checksum did not match, so the download was discarded." => {
