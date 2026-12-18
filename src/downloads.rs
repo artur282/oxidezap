@@ -343,6 +343,53 @@ pub fn valid_base_dir(value: &str) -> Option<PathBuf> {
     crate::paths::valid_directory_setting(value)
 }
 
+/// Effective base folder for downloads: a valid custom setting, or the
+/// platform default. The app and the WebRTC launcher share this resolution so
+/// the sandbox bind-mounts exactly the folder downloads write to.
+pub fn base_dir(default_dir: &Path, configured: Option<&str>) -> PathBuf {
+    configured
+        .and_then(valid_base_dir)
+        .unwrap_or_else(|| default_dir.to_path_buf())
+}
+
+/// One line per folder for `--print-download-dirs`: the platform default first
+/// and the active base folder second.
+pub fn dirs_text(default_dir: &Path, configured: Option<&str>) -> String {
+    format!(
+        "{}\n{}\n",
+        default_dir.display(),
+        base_dir(default_dir, configured).display()
+    )
+}
+
+/// Whether this process is running inside the WebRTC launcher's bubblewrap
+/// sandbox, where only explicitly bind-mounted folders are writable.
+pub fn in_webrtc_sandbox() -> bool {
+    std::env::var_os("OXIDEZAP_WEBRTC_ACTIVE")
+        .is_some_and(|value| value == std::ffi::OsStr::new("1"))
+}
+
+/// Best-effort write probe used before telling the user a new folder applies
+/// immediately. Removes its temporary file on success.
+pub fn directory_writable(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".oxidezap-write-probe-{}", uuid::Uuid::new_v4()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// `YYYY-MM` in UTC. The civil-date conversion is pure, so folder layout tests
 /// do not depend on the host clock or timezone.
 pub fn year_month(at: SystemTime) -> String {
@@ -1043,6 +1090,40 @@ mod tests {
         let file = dir.path().join("file");
         fs::write(&file, b"x").unwrap();
         assert_eq!(valid_base_dir(file.to_str().unwrap()), None);
+    }
+
+    #[test]
+    fn base_directory_resolution_matches_the_launcher_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let default = dir.path().join("Downloads");
+        let custom = dir.path().join("Custom downloads");
+
+        assert_eq!(base_dir(&default, None), default);
+        assert_eq!(base_dir(&default, Some(custom.to_str().unwrap())), custom);
+        assert_eq!(base_dir(&default, Some("relative/path")), default);
+
+        fs::create_dir_all(&default).unwrap();
+        assert_eq!(
+            dirs_text(&default, None),
+            format!("{}\n{}\n", default.display(), default.display())
+        );
+        assert_eq!(
+            dirs_text(&default, custom.to_str()),
+            format!("{}\n{}\n", default.display(), custom.display())
+        );
+    }
+
+    #[test]
+    fn write_probe_creates_missing_directories_and_removes_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nested");
+        assert!(directory_writable(&target));
+        assert!(target.is_dir());
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+
+        let file = dir.path().join("not-a-directory");
+        fs::write(&file, b"x").unwrap();
+        assert!(!directory_writable(&file));
     }
 
     #[test]

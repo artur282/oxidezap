@@ -8,7 +8,9 @@ use gpui::{
     prelude::*, px,
 };
 
-use crate::app::downloads::{DOWNLOAD_HISTORY_LIMIT, valid_base_dir};
+use crate::app::downloads::{
+    DOWNLOAD_HISTORY_LIMIT, directory_writable, in_webrtc_sandbox, valid_base_dir,
+};
 use crate::app::{AppModel, AppModelEntityExt};
 use crate::assets::{ICON_BELL, ICON_GEAR, ICON_INFO, ICON_PALETTE, ICON_SHIELD, ICON_USER};
 use crate::diagnostics;
@@ -2561,6 +2563,7 @@ impl SettingsWindow {
         self.model.update_settings(cx, |settings| {
             settings.downloads_directory = configured;
         });
+        self.warn_if_download_folder_needs_restart(cx);
         cx.notify();
     }
 
@@ -2573,7 +2576,25 @@ impl SettingsWindow {
         self.model.update_settings(cx, |settings| {
             settings.downloads_directory = None;
         });
+        self.warn_if_download_folder_needs_restart(cx);
         cx.notify();
+    }
+
+    /// The WebRTC launcher bind-mounts download folders when it starts, so a
+    /// folder changed in Settings only becomes writable after a full relaunch.
+    fn warn_if_download_folder_needs_restart(&mut self, cx: &mut Context<Self>) {
+        if !in_webrtc_sandbox() {
+            return;
+        }
+        let base_dir = self.model.read(cx).downloads_base_dir();
+        if !directory_writable(&base_dir) {
+            self.downloads_error = Some(
+                t!(
+                    "Folder saved. Quit OxideZap from the tray and open it again to use it; the WebRTC sandbox only mounts the download folder chosen at launch."
+                )
+                .to_string(),
+            );
+        }
     }
 
     fn start_choose_downloads_directory(&mut self, cx: &mut Context<Self>) {

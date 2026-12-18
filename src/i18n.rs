@@ -715,6 +715,10 @@ const SPANISH_KEYS: &[(&str, &str)] = &[
     ),
     ("First-run guide", "Guía inicial"),
     ("Folder", "Carpeta"),
+    (
+        "Folder saved. Quit OxideZap from the tray and open it again to use it; the WebRTC sandbox only mounts the download folder chosen at launch.",
+        "Carpeta guardada. Sal de OxideZap desde la bandeja y vuelve a abrirlo para usarla; el sandbox de WebRTC solo monta la carpeta de descargas elegida al iniciar.",
+    ),
     ("Follow quiet hours", "Seguir el horario de silencio"),
     ("Follow the desktop", "Seguir el escritorio"),
     ("Follow the system theme", "Seguir el tema del sistema"),
@@ -2365,6 +2369,11 @@ fn spanish_translation(key: &str) -> Option<&'static str> {
         }
         "First-run guide" => Some("Guía inicial"),
         "Folder" => Some("Carpeta"),
+        "Folder saved. Quit OxideZap from the tray and open it again to use it; the WebRTC sandbox only mounts the download folder chosen at launch." => {
+            Some(
+                "Carpeta guardada. Sal de OxideZap desde la bandeja y vuelve a abrirlo para usarla; el sandbox de WebRTC solo monta la carpeta de descargas elegida al iniciar.",
+            )
+        }
         "Follow quiet hours" => Some("Seguir el horario de silencio"),
         "Follow the desktop" => Some("Seguir el escritorio"),
         "Follow the system theme" => Some("Seguir el tema del sistema"),

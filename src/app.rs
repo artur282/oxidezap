@@ -3118,11 +3118,10 @@ impl AppModel {
     }
 
     pub fn downloads_base_dir(&self) -> PathBuf {
-        self.settings
-            .downloads_directory
-            .as_deref()
-            .and_then(downloads::valid_base_dir)
-            .unwrap_or_else(|| self.paths.downloads_dir.clone())
+        downloads::base_dir(
+            &self.paths.downloads_dir,
+            self.settings.downloads_directory.as_deref(),
+        )
     }
 
     pub fn download_path(&self, id: &str) -> Option<PathBuf> {

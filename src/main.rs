@@ -78,6 +78,7 @@ struct Cli {
     version: bool,
     smoke_test: bool,
     autostart: bool,
+    print_download_dirs: bool,
     action: Option<Action>,
     account: Option<String>,
     chat: Option<String>,
@@ -96,6 +97,7 @@ impl Cli {
                 "-V" | "--version" => cli.version = true,
                 "--smoke-test" => cli.smoke_test = true,
                 "--autostart" => cli.autostart = true,
+                "--print-download-dirs" => cli.print_download_dirs = true,
                 "--show" => cli.set_action(Action::Show)?,
                 "--toggle" => cli.set_action(Action::Toggle)?,
                 "--lock" => cli.set_action(Action::Lock)?,
@@ -173,6 +175,16 @@ impl Cli {
         }
         if cli.chat.is_some() && cli.share.is_some() {
             return Err("--chat and --share cannot be combined".to_string());
+        }
+        if cli.print_download_dirs
+            && (cli.action.is_some()
+                || cli.account.is_some()
+                || cli.chat.is_some()
+                || cli.share.is_some()
+                || cli.smoke_test
+                || cli.autostart)
+        {
+            return Err("--print-download-dirs cannot be combined with another action".to_string());
         }
         Ok(cli)
     }
@@ -329,6 +341,19 @@ fn main() -> Result<()> {
     } else {
         Paths::discover()?
     };
+
+    if cli.print_download_dirs {
+        let settings = local_settings(&paths);
+        print!(
+            "{}",
+            crate::app::downloads::dirs_text(
+                &paths.downloads_dir,
+                settings.downloads_directory.as_deref()
+            )
+        );
+        std::io::stdout().flush()?;
+        return Ok(());
+    }
 
     let message = match cli.requested_message() {
         Ok(message) => message,
@@ -746,6 +771,7 @@ fn print_help() {
            --downloads             Open the downloads folder\n\
            --status                Print version, accounts, DND, and window count\n\
            --list-accounts         List accounts as id, name, and active state\n\
+           --print-download-dirs   Print the default and active download folders\n\
          \n\
          Other options:\n\
            --autostart             Start hidden when launched at login\n\
@@ -801,6 +827,11 @@ mod tests {
         assert_eq!(
             Cli::parse(&args(&["--list-accounts"])).unwrap().action,
             Some(Action::ListAccounts)
+        );
+        assert!(
+            Cli::parse(&args(&["--print-download-dirs"]))
+                .unwrap()
+                .print_download_dirs
         );
         assert!(Cli::parse(&args(&["--autostart"])).unwrap().autostart);
         assert!(Cli::parse(&args(&["--smoke-test"])).unwrap().smoke_test);
@@ -929,6 +960,8 @@ mod tests {
     fn rejects_conflicting_actions_and_bad_values() {
         assert!(Cli::parse(&args(&["--toggle", "--hide"])).is_err());
         assert!(Cli::parse(&args(&["--status", "--account", "Work"])).is_err());
+        assert!(Cli::parse(&args(&["--print-download-dirs", "--status"])).is_err());
+        assert!(Cli::parse(&args(&["--print-download-dirs", "--account", "Work"])).is_err());
         assert!(Cli::parse(&args(&["--chat", "--hide"])).is_err());
         assert!(Cli::parse(&args(&["--account"])).is_err());
         assert!(Cli::parse(&args(&["--chat"])).is_err());

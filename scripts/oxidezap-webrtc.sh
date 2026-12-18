@@ -59,7 +59,7 @@ BIN="$(readlink -f -- "$BIN")"
 # Query-only invocations do not load WebKit; keep them fast and usable even
 # when the sandbox runtime is not set up yet.
 case "${1:-}" in
-  -h|--help|-V|--version|--status|--list-accounts)
+  -h|--help|-V|--version|--status|--list-accounts|--print-download-dirs)
     exec "$BIN" "${ORIG_ARGS[@]}"
     ;;
 esac
@@ -194,6 +194,15 @@ if [[ ! -d /tmp/.X11-unix ]]; then
 fi
 
 BIN_DIR="$(dirname -- "$BIN")"
+
+# The binary resolves the platform default and the active download folder with
+# the same settings logic the app uses. Both must stay writable inside the
+# sandbox or WebKit downloads fail with EROFS.
+DOWNLOAD_DIRS=()
+while IFS= read -r download_dir; do
+  DOWNLOAD_DIRS+=("$download_dir")
+done < <("$BIN" --print-download-dirs 2>/dev/null || true)
+
 BW_ARGS=(
   --ro-bind / /
   --dev-bind /dev /dev
@@ -222,5 +231,26 @@ if [[ -w "$BIN_DIR" ]]; then
   # oxidezap-bin while running inside the sandbox.
   BW_ARGS+=(--bind "$BIN_DIR" "$BIN_DIR")
 fi
+
+declare -A BOUND_DOWNLOAD_DIRS=()
+add_download_dir() {
+  local dir="$1" resolved
+  [[ -n "$dir" && "$dir" == /* ]] || return 0
+  if ! mkdir -p -- "$dir" 2>/dev/null; then
+    return 0
+  fi
+  resolved="$(readlink -f -- "$dir" 2>/dev/null || true)"
+  if [[ -z "$resolved" || "$resolved" == "/" || ! -d "$resolved" ]]; then
+    return 0
+  fi
+  if [[ -n "${BOUND_DOWNLOAD_DIRS[$resolved]:-}" ]]; then
+    return 0
+  fi
+  BOUND_DOWNLOAD_DIRS[$resolved]=1
+  BW_ARGS+=(--bind "$resolved" "$resolved")
+}
+for download_dir in "${DOWNLOAD_DIRS[@]}"; do
+  add_download_dir "$download_dir"
+done
 
 exec bwrap "${BW_ARGS[@]}" "$BIN" "${ORIG_ARGS[@]}"

@@ -86,7 +86,7 @@ That split matters:
 - **Launch at login** through an XDG autostart entry at `~/.config/autostart/oxidezap.desktop`.
 - **Link handling.** External `http(s)`, `mailto:`, and `tel:` links open in the system browser or application. `wa.me`, `chat.whatsapp.com`, and `web.whatsapp.com` links stay inside OxideZap. WhatsApp's internal `whatsapp.net` utility pages (such as the Flows cache manager) stay in the webview and never open a system browser tab. `whatsapp://` URLs are translated to their WhatsApp Web equivalents.
 - **Native Download Center.** WebKit downloads are tracked with live progress, status, account, size, timestamps, and destination in a bounded 500-entry history. Media saved from the media action menu is recorded the same way, so the Download Center doubles as the downloaded-media gallery per account. Cancel an active transfer, retry a failed one when WebKit exposed an HTTP(S) source, open the file or its folder, copy the path, or remove finished rows. Set a custom base folder and optionally organize files into per-account and `YYYY-MM` subfolders. Names are sanitized, collisions get a numbered suffix, and existing files are never overwritten. Open it from the tray or Settings.
-- **CLI control** with `--toggle`, `--hide`, `--lock`, `--quit`, `--account`, `--chat`, `--share`, `--dnd`, `--downloads`, `--status`, and `--list-accounts`, plus URL forwarding to a running instance.
+- **CLI control** with `--toggle`, `--hide`, `--lock`, `--quit`, `--account`, `--chat`, `--share`, `--dnd`, `--downloads`, `--status`, `--list-accounts`, and `--print-download-dirs`, plus URL forwarding to a running instance.
 
 ### View-once messages
 
@@ -115,7 +115,9 @@ WhatsApp Web enables calling only when the browser exposes `RTCPeerConnection`, 
 `install.sh` installs the raw binary as `~/.local/bin/oxidezap-bin` and a launcher as `~/.local/bin/oxidezap` (the desktop entry also uses it). On launch the launcher downloads three pinned packages into `${XDG_DATA_HOME:-~/.local/share}/oxidezap-webrtc`, verifies their SHA-256 checksums, extracts them, and runs OxideZap inside bubblewrap with:
 - WebKitGTK 2.48.1 (`libwebkit2gtk-4.1-0` and `libjavascriptcoregtk-4.1-0`) from the `ppa:escalion/ppa-webkit2gtk-experimental` archive, including its `webkit2gtk-4.1` injected-bundle/process directory;
 - the `gstreamer1.0-nice` ICE plugin (`libgstnice.so`), without which `createOffer()` fails with `libnice elements are not available`;
-- `GST_PLUGIN_PATH`, `GST_REGISTRY`, `JSC_useSharedArrayBuffer=true`, the X11 socket, private `/tmp`, host `/dev`, and writable user config/cache directories plus app data, session runtime, WebRTC cache and install directories.
+- `GST_PLUGIN_PATH`, `GST_REGISTRY`, `JSC_useSharedArrayBuffer=true`, the X11 socket, private `/tmp`, host `/dev`, and writable user config/cache directories plus app data, session runtime, WebRTC cache, install directories, and both the default and active download folders.
+
+The launcher asks the binary for the platform default and the active download folder (`--print-download-dirs`, using the same XDG and `downloads_directory` resolution as the app), creates them if needed, and bind-mounts both writable; the rest of the host filesystem stays read-only. Because bubblewrap mounts them only at launch, a changed custom download folder takes effect after quitting from the tray and opening OxideZap again, and Settings shows a notice when that restart is required.
 
 The first launch needs `bwrap`, `curl`, `dpkg-deb`, `sha256sum` and network access. No system package is installed or replaced. If a tool, download, checksum or extraction fails, the launcher falls back to the system WebKitGTK binary so OxideZap still starts; `OXIDEZAP_DISABLE_WEBRTC_RUNTIME=1` forces that fallback, and `OXIDEZAP_WEBRTC_QUIET=1` silences its stderr notice. Existing instances keep the WebKit build they started with: quit a running OxideZap before launching the installed wrapper so it uses the WebRTC runtime. From a source checkout, `./scripts/oxidezap-webrtc.sh` uses the same runtime (set `OXIDEZAP_BIN` if needed).
 
@@ -292,6 +294,7 @@ chmod +x oxidezap-v0.1.11-x86_64.AppImage
 | Hide all account windows | `oxidezap --hide` |
 | Print status | `oxidezap --status` |
 | List accounts | `oxidezap --list-accounts` |
+| Print download folders | `oxidezap --print-download-dirs` |
 | Open a chat link | `oxidezap "whatsapp://send?phone=..."` |
 
 ### First-run guide
@@ -350,6 +353,7 @@ Actions:
   --downloads             Open the downloads folder
   --status                Print version, accounts, DND, and window count
   --list-accounts         List accounts as id, name, and active state
+  --print-download-dirs   Print the default and active download folders
 
 Other options:
   --autostart             Start hidden when launched at login
@@ -374,6 +378,8 @@ windows: 1
 ```
 
 `--list-accounts` prints one tab-separated line per account: id, name, and `active` or `inactive`. Names are flattened to one line so a stray newline cannot forge an extra row.
+
+`--print-download-dirs` prints the default download directory and the active download folder (the validated `downloads_directory` setting when present), one absolute path per line. It reads the settings file without contacting the running instance, and the WebRTC launcher uses it to bind both folders writable inside bubblewrap.
 
 `--chat` accepts a phone number (with optional `+`, spaces, dashes, dots, and parentheses) or a phone-based chat id such as `5491100000000@c.us` or `5491100000000@s.whatsapp.net`. It opens the conversation in the active account and never sends a message because it never adds WhatsApp's `text` parameter. Group ids cannot be deep-linked by WhatsApp Web and are rejected with a clear error.
 
@@ -625,7 +631,7 @@ Storage cleanup uses the same channel protocol. The GPUI side asks the GTK threa
 - **Connection detection is best-effort.** The injected script relies on `navigator.onLine` and a small set of QR-container selectors. `navigator.onLine` reflects the OS network interface, not real reachability, and WhatsApp Web can change its DOM at any time. Native load-failure signals and the 30 s load timeout are the fallback; WhatsApp Web may also reconnect on its own before a reload is needed.
 - **Automatic reconnect does not preserve an unsent draft.** OxideZap only reloads a page that is already in a load error state, but a draft composed inside a page that later errors may be lost. Use **Retry now** deliberately when the page is still usable.
 - **The first login requires a QR scan** from the WhatsApp mobile app.
-- **Downloads depend on WebKit's delivery mode.** Files served as ordinary HTTP(S) responses can be tracked, cancelled, and retried. `blob:` and `data:` media saved through the media action menu also appear in the Download Center, but they cannot be retried later because the page revokes those URLs. Encrypted media that never becomes a normal download and view-once media do not appear in the Download Center; view-once downloads are deliberately unsupported.
+- **Downloads depend on WebKit's delivery mode.** Files served as ordinary HTTP(S) responses can be tracked, cancelled, and retried. `blob:` and `data:` media saved through the media action menu also appear in the Download Center, but they cannot be retried later because the page revokes those URLs. Encrypted media that never becomes a normal download and view-once media do not appear in the Download Center; view-once downloads are deliberately unsupported. The WebRTC launcher bind-mounts the default and active download folders writable at startup; if you change a custom download folder, quit from the tray and open OxideZap again so the sandbox mounts the new folder.
 - **The media action menu is experimental and DOM-dependent.** It recognizes media from the element under the pointer and a bounded set of view-once, sticker, and avatar markers. WhatsApp Web can change its markup at any time; the menu then stops appearing for the affected media instead of breaking the chat. It is enabled by default, can be turned off in Settings > General, and only handles media the page already decrypted for the signed-in account. A single transfer is capped at 64 MB; larger images, videos, or audio must use WhatsApp's own download control. Document attachments keep working through WhatsApp's own download button, which also feeds the Download Center. Bulk download of a selection is not implemented: WhatsApp Web forwards or deletes selected messages but does not expose their media as file URLs, so every media action remains an explicit per-item gesture.
 - **Automatic updates verify the file, not the publisher.** The SHA-256 comes from the same HTTPS release, so it catches a corrupted or truncated download but not a compromised GitHub account or signing token. Only the AppImage and the binary installed by `install.sh` in a writable directory can replace themselves; Flatpak updates come from the bundle or the remote that installed OxideZap, and development builds never update. A failed download or install leaves the current executable untouched.
 - **Diagnostics are best effort.** GTK and WebKitGTK versions come from the loaded libraries, and CPU, memory, distribution, and session details come from `/proc`, `/etc/os-release`, and environment variables; a sandbox may hide some of them. The session log is written at info level and can contain account ids, WhatsApp URLs, and file paths, so review it before sharing. It is never included in the report automatically.
