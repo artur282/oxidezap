@@ -24,7 +24,7 @@ OxideZap is an open-source **WhatsApp Web desktop client for Linux**. It gives W
 
 The native shell is written in **Rust** and rendered with **[GPUI](https://gpui.rs)**, the GPU-accelerated UI framework behind [Zed](https://zed.dev). The WhatsApp Web page itself runs in **WebKitGTK**, the web engine already shipped by most Linux distributions. There is no Electron, no bundled Chromium, and no Node.js runtime. OxideZap can also create and send sound stickers from a video, GIF or image directly in WhatsApp Web.
 
-OxideZap 1.0.0 implements the features described below. Linux with X11 or XWayland is the supported platform; the native shell exposes AT-SPI accessibility semantics and stores manual proxy passwords in the desktop Secret Service keyring. See [Limitations](#limitations) for native Wayland and packaging constraints.
+OxideZap 1.1.0 implements the features described below. Linux with X11 or XWayland is the supported platform; the native shell exposes AT-SPI accessibility semantics and stores manual proxy passwords in the desktop Secret Service keyring. See [Limitations](#limitations) for native Wayland and packaging constraints.
 
 ## Why GPUI?
 
@@ -210,7 +210,7 @@ update-desktop-database ~/.local/share/applications
 Each release publishes `oxidezap-vVERSION-x86_64.flatpak`. The bundle targets the GNOME 51 runtime and exports the desktop entry, icon, AppStream metadata, and the `whatsapp://` handler.
 
 ```bash
-flatpak install --user ./oxidezap-v1.0.0-x86_64.flatpak
+flatpak install --user ./oxidezap-v1.1.0-x86_64.flatpak
 # If the desktop did not register the handler automatically:
 xdg-mime default io.github.artur282.OxideZap.desktop x-scheme-handler/whatsapp
 flatpak run io.github.artur282.OxideZap
@@ -251,10 +251,10 @@ Each release publishes `oxidezap-vVERSION-x86_64.AppImage`. It bundles the Oxide
 On top of the [system requirements](#requirements), the AppImage needs glibc 2.39 or newer (it is built on Ubuntu 24.04) and FUSE support to mount it: a `/dev/fuse` device and a setuid `fusermount`/`fusermount3` helper (`fuse3` on Ubuntu 24.04). The pinned static runtime does not need `libfuse2`. Without FUSE, use the runtime's extract-and-run flag:
 
 ```bash
-chmod +x oxidezap-v1.0.0-x86_64.AppImage
-./oxidezap-v1.0.0-x86_64.AppImage
+chmod +x oxidezap-v1.1.0-x86_64.AppImage
+./oxidezap-v1.1.0-x86_64.AppImage
 # or, without FUSE:
-./oxidezap-v1.0.0-x86_64.AppImage --appimage-extract-and-run
+./oxidezap-v1.1.0-x86_64.AppImage --appimage-extract-and-run
 ```
 
 `AppRun` checks the dynamic linker before starting and prints the package names to install when WebKitGTK, GTK 3, or another required library is missing. To integrate the AppImage with the desktop and the `whatsapp://` handler, use AppImageLauncher or extract the desktop entry and icon with `--appimage-extract` and install them manually. There is no uninstall step: remove the AppImage file. Settings and accounts remain in the native paths under `~/.config/oxidezap/` and `~/.local/share/oxidezap/`.
@@ -371,7 +371,7 @@ Every action is forwarded to the running instance over the local single-instance
 `--status` prints stable `key: value` lines:
 
 ```text
-version: 1.0.0
+version: 1.1.0
 running: true
 accounts: 2
 active_account: 8a4e...
@@ -700,6 +700,7 @@ CI validates the Flatpak manifest and its vendored cargo sources JSON, desktop e
 - [x] v0.1.11: security, privacy, and robustness hardening across WebKit message handlers, settings validation, notifications, lock/boss windows, download layout, automatic updates, and runtime fallbacks
 - [x] v0.1.12: the WebRTC launcher mounts the default and configured download folders writable so WebKit and media downloads work inside the sandbox
 - [x] v1.0.0: signed updates, dependency audit gate, SHA-pinned CI, vendored Flatpak sources, startup WebKitGTK check, lock throttling, Open with MIME/file URIs, scrubbed crash log, and aarch64 tarballs
+- [x] v1.1.0: native AT-SPI accessibility semantics, Secret Service keyring storage for manual proxy passwords, CI Xvfb GUI smoke test, and XDG desktop quick actions
 - [x] Distribution packaging: Flatpak and AppImage artifacts, plus x86_64 and aarch64 tarballs
 - [ ] Native Wayland support without XWayland
 - [ ] Flathub publication

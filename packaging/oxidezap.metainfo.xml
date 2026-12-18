@@ -30,6 +30,18 @@
     <binary>oxidezap</binary>
   </provides>
   <releases>
+    <release version="1.1.0" date="2026-12-18">
+      <description>
+        <p>Native shell windows now expose AccessKit/AT-SPI accessibility
+        semantics with roles, names, states, and actions across account, lock,
+        settings, palette, onboarding, and downloads windows. Manual proxy
+        passwords are stored in the desktop Secret Service keyring and legacy
+        plaintext settings migrate automatically. CI runs the X11/WebKit GUI
+        smoke test under Xvfb, the desktop entry adds Toggle, Lock, and
+        Downloads quick actions, and the Flatpak manifest permits Secret
+        Service keyring access.</p>
+      </description>
+    </release>
     <release version="1.0.0" date="2026-12-18">
       <description>
         <p>Security and reliability milestone: release checksums are signed with
