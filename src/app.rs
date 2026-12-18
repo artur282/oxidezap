@@ -1451,7 +1451,7 @@ impl AppModel {
                 self.pending_urls.insert(account_id, chat.web_url());
             }
         }
-        if let Some(InstanceMessage::Share { account, path }) = &initial_action {
+        if let Some(InstanceMessage::Share { account, paths }) = &initial_action {
             let account_id = match account {
                 Some(query) => resolve_account(&self.settings, query).ok(),
                 None => self.settings.active_account_id(),
@@ -1461,7 +1461,7 @@ impl AppModel {
                 self.pending_shares
                     .entry(account_id)
                     .or_default()
-                    .push(path.clone());
+                    .extend(paths.iter().cloned());
             }
         }
         if let Some(InstanceMessage::OpenUrl(url)) = &initial_action {
@@ -2972,8 +2972,8 @@ impl AppModel {
             InstanceMessage::OpenChat { account, chat } => {
                 self.open_chat(account, chat, cx).map(|_| None)
             }
-            InstanceMessage::Share { account, path } => {
-                self.share_paths(account, path, cx).map(Some)
+            InstanceMessage::Share { account, paths } => {
+                self.share_paths(account, paths, cx).map(Some)
             }
             InstanceMessage::SetDoNotDisturb(mode) => {
                 self.apply_do_not_disturb(mode, cx);
@@ -3061,13 +3061,13 @@ impl AppModel {
         }
     }
 
-    /// Queues a validated local file for the account's WhatsApp attachment
+    /// Queues validated local files for the account's WhatsApp attachment
     /// preview. Nothing is sent: WhatsApp keeps the normal composer preview,
     /// and the user has to press send.
     fn share_paths(
         &mut self,
         account: Option<String>,
-        path: PathBuf,
+        paths: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Result<String, String> {
         if self.locked {
@@ -3080,7 +3080,7 @@ impl AppModel {
                 .active_account_id()
                 .ok_or_else(|| "no active account; pass --account".to_string())?,
         };
-        let files = crate::webview::validate_share_paths(std::slice::from_ref(&path))?;
+        let files = crate::webview::validate_share_paths(&paths)?;
         let name = self.account_name(&account_id);
         if self.settings.active_account.as_deref() != Some(account_id.as_str()) {
             self.settings.active_account = Some(account_id.clone());
@@ -3088,12 +3088,12 @@ impl AppModel {
         }
         self.show_account_window(&account_id, cx);
         if self.account_windows.contains_key(&account_id) && self.page_ready.contains(&account_id) {
-            self.gtk.paste_paths(&account_id, vec![path]);
+            self.gtk.paste_paths(&account_id, paths);
         } else {
             self.pending_shares
                 .entry(account_id.clone())
                 .or_default()
-                .push(path);
+                .extend(paths);
             self.open_account_window(&account_id, cx);
         }
         let count = files.len();

@@ -168,7 +168,7 @@ fi
 
 TMP_DESKTOP=$(mktemp)
 trap 'rm -f "$TMP_DESKTOP"' EXIT
-EXEC_LINE="Exec=$EXEC_PATH %u" awk '
+EXEC_LINE="Exec=$EXEC_PATH %U" awk '
     /^Exec=/ { print ENVIRON["EXEC_LINE"]; next }
     { print }
 ' "$DESKTOP_SOURCE" > "$TMP_DESKTOP"

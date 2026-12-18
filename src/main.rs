@@ -82,7 +82,7 @@ struct Cli {
     action: Option<Action>,
     account: Option<String>,
     chat: Option<String>,
-    share: Option<String>,
+    share: Vec<PathBuf>,
 }
 
 impl Cli {
@@ -128,7 +128,7 @@ impl Cli {
                         .get(index)
                         .filter(|value| !value.is_empty() && !value.starts_with('-'))
                         .ok_or("--share requires a file path")?;
-                    cli.set_share(value)?;
+                    cli.add_share(value)?;
                 }
                 "--dnd" => {
                     let mut mode = DndMode::On;
@@ -147,7 +147,7 @@ impl Cli {
                     cli.set_chat(&other["--chat=".len()..])?;
                 }
                 other if other.starts_with("--share=") => {
-                    cli.set_share(&other["--share=".len()..])?;
+                    cli.add_share(&other["--share=".len()..])?;
                 }
                 other if other.starts_with("--dnd=") => {
                     cli.set_action(Action::Dnd(parse_dnd(&other["--dnd=".len()..])?))?;
@@ -155,32 +155,35 @@ impl Cli {
                 other if other.starts_with("--") => {
                     return Err(format!("unknown option: {other}"));
                 }
+                other if other.starts_with('-') => {
+                    return Err(format!("unexpected argument: {other}"));
+                }
                 other if is_url(other) => {
                     if other.chars().any(char::is_control) {
                         return Err("URL arguments must be a single line".to_string());
                     }
                     cli.set_action(Action::OpenUrl(other.to_string()))?;
                 }
-                other => return Err(format!("unexpected argument: {other}")),
+                other => cli.add_share(other)?,
             }
             index += 1;
         }
 
         if cli.action.is_some()
-            && (cli.account.is_some() || cli.chat.is_some() || cli.share.is_some())
+            && (cli.account.is_some() || cli.chat.is_some() || !cli.share.is_empty())
         {
             return Err(
                 "--account, --chat, and --share cannot be combined with another action".to_string(),
             );
         }
-        if cli.chat.is_some() && cli.share.is_some() {
+        if cli.chat.is_some() && !cli.share.is_empty() {
             return Err("--chat and --share cannot be combined".to_string());
         }
         if cli.print_download_dirs
             && (cli.action.is_some()
                 || cli.account.is_some()
                 || cli.chat.is_some()
-                || cli.share.is_some()
+                || !cli.share.is_empty()
                 || cli.smoke_test
                 || cli.autostart)
         {
@@ -224,43 +227,38 @@ impl Cli {
         Ok(())
     }
 
-    fn set_share(&mut self, value: &str) -> Result<(), String> {
-        if value.is_empty() {
-            return Err("--share requires a file path".to_string());
-        }
-        if value.chars().any(char::is_control) {
-            return Err("the shared file path must be a single line".to_string());
-        }
-        if self.share.is_some() {
-            return Err("--share was supplied more than once".to_string());
-        }
-        self.share = Some(value.to_string());
+    fn add_share(&mut self, value: &str) -> Result<(), String> {
+        self.share.push(parse_share_argument(value)?);
         Ok(())
     }
 
-    /// Validates the shared path and stores its canonical form, so a relative
-    /// path means the same file for the CLI and the running instance.
+    /// Validates all shared paths together and stores their canonical forms,
+    /// so a relative path means the same file for the CLI and the running
+    /// instance while preserving the requested order.
     fn validate_share(&mut self) -> Result<(), String> {
-        let Some(raw) = self.share.clone() else {
+        if self.share.is_empty() {
             return Ok(());
-        };
-        let files = crate::webview::validate_share_paths(&[PathBuf::from(raw)])?;
-        let canonical = files[0]
-            .path
-            .canonicalize()
-            .map_err(|error| format!("could not resolve the shared file: {error}"))?;
-        let value = canonical
-            .to_str()
-            .ok_or("the shared file path must be valid UTF-8")?;
-        self.share = Some(value.to_string());
+        }
+        crate::webview::validate_share_paths(&self.share)?;
+        let mut canonical = Vec::with_capacity(self.share.len());
+        for path in &self.share {
+            let resolved = path
+                .canonicalize()
+                .map_err(|error| format!("could not resolve the shared file: {error}"))?;
+            if resolved.to_str().is_none() {
+                return Err("the shared file path must be valid UTF-8".to_string());
+            }
+            canonical.push(resolved);
+        }
+        self.share = canonical;
         Ok(())
     }
 
     fn requested_message(&self) -> Result<InstanceMessage, String> {
-        if let Some(raw) = &self.share {
+        if !self.share.is_empty() {
             return Ok(InstanceMessage::Share {
                 account: self.account.clone(),
-                path: PathBuf::from(raw),
+                paths: self.share.clone(),
             });
         }
         if let Some(raw) = &self.chat {
@@ -292,6 +290,38 @@ fn is_url(value: &str) -> bool {
     value.starts_with("whatsapp://")
         || value.starts_with("http://")
         || value.starts_with("https://")
+}
+
+/// Converts one share CLI argument (a plain path or a `file://` URL) into a
+/// local path. URLs with another scheme are rejected: only local files can be
+/// attached.
+fn parse_share_argument(value: &str) -> Result<PathBuf, String> {
+    if value.is_empty() {
+        return Err("--share requires a file path".to_string());
+    }
+    if value.chars().any(char::is_control) {
+        return Err("the shared file path must be a single line".to_string());
+    }
+    let is_file_uri = value
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"));
+    let path = if is_file_uri {
+        let url = url::Url::parse(value)
+            .map_err(|error| format!("invalid file URL '{value}': {error}"))?;
+        if url.scheme() != "file" {
+            return Err(format!("only file:// URLs can be shared: {value}"));
+        }
+        url.to_file_path()
+            .map_err(|_| format!("file:// URLs must refer to a local absolute path: {value}"))?
+    } else if url::Url::parse(value).is_ok() {
+        return Err(format!("only file:// URLs can be shared: {value}"));
+    } else {
+        PathBuf::from(value)
+    };
+    if path.to_string_lossy().chars().any(char::is_control) {
+        return Err("the shared file path must be a single line".to_string());
+    }
+    Ok(path)
 }
 
 fn parse_dnd(value: &str) -> Result<DndMode, String> {
@@ -756,7 +786,7 @@ fn print_help() {
         "OxideZap {}\n\
          A native WhatsApp Web desktop client for Linux, built with Rust and GPUI.\n\
          \n\
-         Usage: oxidezap [OPTIONS] [URL]\n\
+         Usage: oxidezap [OPTIONS] [FILE...] [URL]\n\
          \n\
          Actions:\n\
            (no option)             Show the running instance, or start it\n\
@@ -766,7 +796,7 @@ fn print_help() {
            --quit                  Quit the running instance\n\
            --account <id|name>     Open or focus an account\n\
            --chat <phone|id>       Open a chat in the active account (never sends)\n\
-           --share <path>          Attach a file to the active account (never sends)\n\
+           --share <path>          Attach files to the active account (never sends)\n\
            --dnd [MODE]            Set Do Not Disturb: on, off, 1h, or tomorrow\n\
            --downloads             Open the downloads folder\n\
            --status                Print version, accounts, DND, and window count\n\
@@ -782,8 +812,10 @@ fn print_help() {
          --dnd 1h enables Do Not Disturb for one hour and --dnd tomorrow until\n\
          the next local midnight. Use Settings or the tray for recurring quiet hours.\n\
          --chat accepts a phone number or <number>@c.us and never sends a message.\n\
-         --share accepts a regular file up to 64 MB and leaves it in WhatsApp's\n\
-         attachment preview; combine it with --account to choose the account.\n\
+         --share and positional files accept local paths or file:// URIs, up to\n\
+         64 MB in total, and leave them in WhatsApp's attachment preview. Repeat\n\
+         --share or pass several files; combine with --account to choose the\n\
+         account. Nothing is sent automatically.\n\
          URLs: whatsapp://send?phone=..., https://wa.me/..., https://chat.whatsapp.com/...\n\
          The application requires WebKitGTK 4.1 and an X11 or XWayland session.",
         env!("CARGO_PKG_VERSION")
@@ -854,12 +886,28 @@ mod tests {
     #[test]
     fn share_accepts_a_path_and_an_optional_account() {
         let cli = Cli::parse(&args(&["--share", "/tmp/photo one.png"])).unwrap();
-        assert_eq!(cli.share.as_deref(), Some("/tmp/photo one.png"));
+        assert_eq!(cli.share, vec![PathBuf::from("/tmp/photo one.png")]);
         assert_eq!(cli.action, None);
 
         let cli = Cli::parse(&args(&["--account=Work", "--share=/tmp/report.pdf"])).unwrap();
         assert_eq!(cli.account.as_deref(), Some("Work"));
-        assert_eq!(cli.share.as_deref(), Some("/tmp/report.pdf"));
+        assert_eq!(cli.share, vec![PathBuf::from("/tmp/report.pdf")]);
+
+        let cli = Cli::parse(&args(&[
+            "--account",
+            "Work",
+            "/tmp/photo one.png",
+            "report.pdf",
+        ]))
+        .unwrap();
+        assert_eq!(cli.account.as_deref(), Some("Work"));
+        assert_eq!(
+            cli.share,
+            vec![
+                PathBuf::from("/tmp/photo one.png"),
+                PathBuf::from("report.pdf"),
+            ]
+        );
     }
 
     #[test]
@@ -870,7 +918,7 @@ mod tests {
             cli.requested_message().unwrap(),
             InstanceMessage::Share {
                 account: Some("Work".to_string()),
-                path: PathBuf::from("/tmp/clip.mp4"),
+                paths: vec![PathBuf::from("/tmp/clip.mp4")],
             }
         );
         let cli = Cli::parse(&args(&["--share", "/tmp/clip.mp4"])).unwrap();
@@ -878,8 +926,93 @@ mod tests {
             cli.requested_message().unwrap(),
             InstanceMessage::Share {
                 account: None,
-                path: PathBuf::from("/tmp/clip.mp4"),
+                paths: vec![PathBuf::from("/tmp/clip.mp4")],
             }
+        );
+    }
+
+    #[test]
+    fn share_accepts_multiple_files_file_uris_and_plain_paths_in_order() {
+        let cli = Cli::parse(&args(&[
+            "--share",
+            "/tmp/first.png",
+            "/tmp/second.pdf",
+            "--share=/tmp/third.mp4",
+            "file:///tmp/fourth%20file.jpg",
+            "relative%20name.txt",
+        ]))
+        .unwrap();
+
+        assert_eq!(cli.action, None);
+        assert_eq!(
+            cli.requested_message().unwrap(),
+            InstanceMessage::Share {
+                account: None,
+                paths: vec![
+                    PathBuf::from("/tmp/first.png"),
+                    PathBuf::from("/tmp/second.pdf"),
+                    PathBuf::from("/tmp/third.mp4"),
+                    PathBuf::from("/tmp/fourth file.jpg"),
+                    PathBuf::from("relative%20name.txt"),
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn converts_local_file_uris_to_share_paths() {
+        let cli = Cli::parse(&args(&["file:///tmp/photo%20one.png"])).unwrap();
+        assert_eq!(
+            cli.requested_message().unwrap(),
+            InstanceMessage::Share {
+                account: None,
+                paths: vec![PathBuf::from("/tmp/photo one.png")],
+            }
+        );
+
+        let cli = Cli::parse(&args(&["--share", "file://localhost/tmp/report.pdf"])).unwrap();
+        assert_eq!(cli.share, vec![PathBuf::from("/tmp/report.pdf")]);
+    }
+
+    #[test]
+    fn share_rejects_non_file_urls_and_remote_file_urls() {
+        assert_eq!(
+            Cli::parse(&args(&["--share", "https://example.com/photo.png"])).unwrap_err(),
+            "only file:// URLs can be shared: https://example.com/photo.png"
+        );
+        assert_eq!(
+            Cli::parse(&args(&["--share=ftp://example.com/report.pdf"])).unwrap_err(),
+            "only file:// URLs can be shared: ftp://example.com/report.pdf"
+        );
+        assert_eq!(
+            Cli::parse(&args(&["ftp://example.com/report.pdf"])).unwrap_err(),
+            "only file:// URLs can be shared: ftp://example.com/report.pdf"
+        );
+        assert!(Cli::parse(&args(&["mailto:user@example.com"])).is_err());
+        assert_eq!(
+            Cli::parse(&args(&["file://remote-host/tmp/photo.png"])).unwrap_err(),
+            "file:// URLs must refer to a local absolute path: file://remote-host/tmp/photo.png"
+        );
+        assert!(Cli::parse(&args(&["--share", "file://remote-host/tmp/photo.png"])).is_err());
+    }
+
+    #[test]
+    fn share_rejects_control_characters() {
+        assert_eq!(
+            Cli::parse(&args(&["--share=a\nb"])).unwrap_err(),
+            "the shared file path must be a single line"
+        );
+        assert_eq!(
+            Cli::parse(&args(&["--share", "a\tb.png"])).unwrap_err(),
+            "the shared file path must be a single line"
+        );
+        assert_eq!(
+            Cli::parse(&args(&["a\nb.png"])).unwrap_err(),
+            "the shared file path must be a single line"
+        );
+        assert_eq!(
+            Cli::parse(&args(&["file:///tmp/a%0Ab.png"])).unwrap_err(),
+            "the shared file path must be a single line"
         );
     }
 
@@ -892,9 +1025,34 @@ mod tests {
 
         cli.validate_share().unwrap();
 
+        assert_eq!(cli.share, vec![file.canonicalize().unwrap()]);
+    }
+
+    #[test]
+    fn validates_all_share_paths_together_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.png");
+        let second = dir.path().join("second.pdf");
+        std::fs::write(&first, b"png").unwrap();
+        std::fs::write(&second, b"pdf").unwrap();
+        let mut cli = Cli::parse(&args(&[
+            "--share",
+            first.to_str().unwrap(),
+            second.to_str().unwrap(),
+        ]))
+        .unwrap();
+
+        cli.validate_share().unwrap();
+
+        let first = first.canonicalize().unwrap();
+        let second = second.canonicalize().unwrap();
+        assert_eq!(cli.share, vec![first.clone(), second.clone()]);
         assert_eq!(
-            cli.share.as_deref(),
-            Some(file.canonicalize().unwrap().to_str().unwrap())
+            cli.requested_message().unwrap(),
+            InstanceMessage::Share {
+                account: None,
+                paths: vec![first, second],
+            }
         );
     }
 
@@ -911,11 +1069,51 @@ mod tests {
         let mut directory = Cli::parse(&args(&["--share", dir.path().to_str().unwrap()])).unwrap();
         assert!(directory.validate_share().is_err());
 
+        let existing = dir.path().join("photo.png");
+        std::fs::write(&existing, b"png").unwrap();
+        let mut partial = Cli::parse(&args(&[
+            existing.to_str().unwrap(),
+            dir.path().join("missing.pdf").to_str().unwrap(),
+        ]))
+        .unwrap();
+        assert!(partial.validate_share().is_err());
+
         assert!(Cli::parse(&args(&["--share"])).is_err());
         assert!(Cli::parse(&args(&["--share="])).is_err());
         assert!(Cli::parse(&args(&["--share", "--toggle"])).is_err());
-        assert!(Cli::parse(&args(&["--share", "/tmp/a", "--chat", "123456"])).is_err());
         assert!(Cli::parse(&args(&["--share=a\nb"])).is_err());
+    }
+
+    #[test]
+    fn share_mixing_rules_match_other_actions() {
+        assert_eq!(
+            Cli::parse(&args(&["--share", "/tmp/a", "--chat", "123456"])).unwrap_err(),
+            "--chat and --share cannot be combined"
+        );
+        assert_eq!(
+            Cli::parse(&args(&["/tmp/a.png", "--chat", "123456"])).unwrap_err(),
+            "--chat and --share cannot be combined"
+        );
+        assert_eq!(
+            Cli::parse(&args(&["--toggle", "/tmp/a.png"])).unwrap_err(),
+            "--account, --chat, and --share cannot be combined with another action"
+        );
+        assert_eq!(
+            Cli::parse(&args(&["/tmp/a.png", "--status"])).unwrap_err(),
+            "--account, --chat, and --share cannot be combined with another action"
+        );
+        assert_eq!(
+            Cli::parse(&args(&["file:///tmp/a.png", "https://wa.me/123456"])).unwrap_err(),
+            "--account, --chat, and --share cannot be combined with another action"
+        );
+        assert_eq!(
+            Cli::parse(&args(&["--print-download-dirs", "/tmp/a.png"])).unwrap_err(),
+            "--print-download-dirs cannot be combined with another action"
+        );
+        assert_eq!(
+            Cli::parse(&args(&["--share", "/tmp/a.png", "--print-download-dirs"])).unwrap_err(),
+            "--print-download-dirs cannot be combined with another action"
+        );
     }
 
     #[test]
@@ -967,7 +1165,11 @@ mod tests {
         assert!(Cli::parse(&args(&["--chat"])).is_err());
         assert!(Cli::parse(&args(&["--account="])).is_err());
         assert!(Cli::parse(&args(&["--unknown"])).is_err());
-        assert!(Cli::parse(&args(&["not-a-url"])).is_err());
+        assert!(Cli::parse(&args(&["-x"])).is_err());
+        assert_eq!(
+            Cli::parse(&args(&["not-a-url"])).unwrap().share,
+            vec![PathBuf::from("not-a-url")]
+        );
     }
 
     #[test]

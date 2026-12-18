@@ -129,16 +129,23 @@ pub enum InstanceMessage {
     OpenDownloads,
     Status,
     ListAccounts,
-    /// Attaches a local file to the given account (or the active account when
-    /// `account` is `None`). The receiving instance validates the path again.
+    /// Attaches local files to the given account (or the active account when
+    /// `account` is `None`). The receiving instance validates every path
+    /// again.
     Share {
         account: Option<String>,
-        path: PathBuf,
+        paths: Vec<PathBuf>,
     },
 }
 
 impl InstanceMessage {
     pub fn parse(line: &str) -> Option<Self> {
+        // Trim line endings before matching so a share line keeps trailing
+        // tabs, which are empty path fields and must be rejected.
+        let line = line.trim_end_matches(['\r', '\n']);
+        if let Some(rest) = line.trim_start().strip_prefix("share\t") {
+            return Self::parse_share(rest);
+        }
         let line = line.trim();
         match line {
             "" | "show" | "--show" => Some(Self::Show),
@@ -170,9 +177,6 @@ impl InstanceMessage {
         if let Some(rest) = line.strip_prefix("chat ") {
             return Self::parse_chat(rest);
         }
-        if let Some(rest) = line.strip_prefix("share\t") {
-            return Self::parse_share(rest);
-        }
         if let Some(mode) = line.strip_prefix("dnd ").and_then(DndMode::parse) {
             return Some(Self::SetDoNotDisturb(mode));
         }
@@ -180,19 +184,24 @@ impl InstanceMessage {
     }
 
     fn parse_share(rest: &str) -> Option<Self> {
-        let (account, path) = rest.split_once('\t')?;
+        let mut fields = rest.split('\t');
+        let account = fields.next()?;
         let account = match account {
             "" => return None,
             "-" => None,
             value => Some(value.to_string()),
         };
-        if path.is_empty() || path.chars().any(char::is_control) {
+        let mut paths = Vec::new();
+        for path in fields {
+            if path.is_empty() || path.chars().any(char::is_control) {
+                return None;
+            }
+            paths.push(PathBuf::from(path));
+        }
+        if paths.is_empty() {
             return None;
         }
-        Some(Self::Share {
-            account,
-            path: PathBuf::from(path),
-        })
+        Some(Self::Share { account, paths })
     }
 
     fn parse_chat(rest: &str) -> Option<Self> {
@@ -228,11 +237,14 @@ impl InstanceMessage {
             Self::OpenDownloads => "downloads".to_string(),
             Self::Status => "status".to_string(),
             Self::ListAccounts => "list-accounts".to_string(),
-            Self::Share { account, path } => format!(
-                "share\t{}\t{}",
-                account.as_deref().unwrap_or("-"),
-                path.display()
-            ),
+            Self::Share { account, paths } => {
+                let mut line = format!("share\t{}", account.as_deref().unwrap_or("-"));
+                for path in paths {
+                    line.push('\t');
+                    line.push_str(&path.display().to_string());
+                }
+                line
+            }
         }
     }
 
@@ -604,14 +616,24 @@ mod tests {
             InstanceMessage::parse("share\t-\t/home/user/photo one.png"),
             Some(InstanceMessage::Share {
                 account: None,
-                path: PathBuf::from("/home/user/photo one.png"),
+                paths: vec![PathBuf::from("/home/user/photo one.png")],
             })
         );
         assert_eq!(
             InstanceMessage::parse("share\tWork Phone\t/home/user/report.pdf"),
             Some(InstanceMessage::Share {
                 account: Some("Work Phone".to_string()),
-                path: PathBuf::from("/home/user/report.pdf"),
+                paths: vec![PathBuf::from("/home/user/report.pdf")],
+            })
+        );
+        assert_eq!(
+            InstanceMessage::parse("share\tWork\t/home/user/photo one.png\t/home/user/report.pdf"),
+            Some(InstanceMessage::Share {
+                account: Some("Work".to_string()),
+                paths: vec![
+                    PathBuf::from("/home/user/photo one.png"),
+                    PathBuf::from("/home/user/report.pdf"),
+                ],
             })
         );
         assert_eq!(InstanceMessage::parse("nonsense"), None);
@@ -641,15 +663,19 @@ mod tests {
             InstanceMessage::ListAccounts,
             InstanceMessage::Share {
                 account: None,
-                path: PathBuf::from("/home/user/photo one.png"),
+                paths: vec![PathBuf::from("/home/user/photo one.png")],
             },
             InstanceMessage::Share {
                 account: Some("Work".to_string()),
-                path: PathBuf::from("/home/user/report.pdf"),
+                paths: vec![PathBuf::from("/home/user/report.pdf")],
             },
             InstanceMessage::Share {
                 account: Some("Work Phone".to_string()),
-                path: PathBuf::from("/home/user/photo one.png"),
+                paths: vec![
+                    PathBuf::from("/home/user/photo one.png"),
+                    PathBuf::from("/home/user/report.pdf"),
+                    PathBuf::from("/home/user/clip.mp4"),
+                ],
             },
         ];
         for message in messages {
@@ -659,6 +685,28 @@ mod tests {
                 "round trip failed for {message:?}"
             );
         }
+    }
+
+    #[test]
+    fn share_wire_format_is_backward_compatible_and_supports_multiple_paths() {
+        let single = InstanceMessage::Share {
+            account: None,
+            paths: vec![PathBuf::from("/tmp/photo.png")],
+        };
+        assert_eq!(single.encode(), "share\t-\t/tmp/photo.png");
+
+        let multiple = InstanceMessage::Share {
+            account: Some("Work".to_string()),
+            paths: vec![
+                PathBuf::from("/tmp/photo.png"),
+                PathBuf::from("/tmp/report.pdf"),
+            ],
+        };
+        assert_eq!(
+            multiple.encode(),
+            "share\tWork\t/tmp/photo.png\t/tmp/report.pdf"
+        );
+        assert_eq!(InstanceMessage::parse(&multiple.encode()), Some(multiple));
     }
 
     #[test]
@@ -673,9 +721,15 @@ mod tests {
         assert_eq!(InstanceMessage::parse("account "), None);
         assert_eq!(InstanceMessage::parse("share\t-"), None);
         assert_eq!(InstanceMessage::parse("share\t-\t"), None);
+        assert_eq!(InstanceMessage::parse("share\t-\t/tmp/a\t"), None);
+        assert_eq!(InstanceMessage::parse("share\t-\t\t/tmp/a"), None);
+        assert_eq!(InstanceMessage::parse("share\t-\t/tmp/a\t\t/tmp/b"), None);
         assert_eq!(InstanceMessage::parse("share"), None);
+        assert_eq!(InstanceMessage::parse("share\t\t/tmp/a"), None);
         assert_eq!(InstanceMessage::parse("share\t-\t/tmp/a\nb"), None);
+        assert_eq!(InstanceMessage::parse("share\t-\t/tmp/a\rb"), None);
         assert_eq!(InstanceMessage::parse("share\t-\t/tmp/\0file"), None);
+        assert_eq!(InstanceMessage::parse("share\t-\t/tmp/a\t/tmp/b\nc"), None);
     }
 
     #[test]
