@@ -396,12 +396,8 @@ fn main() -> Result<()> {
     let first_run = !smoke && !settings_existed;
 
     let (gtk_events_tx, gtk_events_rx) = unbounded();
-    let gtk: GtkHandle = webview::spawn(
-        gtk_events_tx,
-        paths.downloads_dir.clone(),
-        settings.notifications,
-    )
-    .context("WebKit could not start")?;
+    let gtk: GtkHandle = webview::spawn(gtk_events_tx, paths.downloads_dir.clone())
+        .context("WebKit could not start")?;
 
     let (instance_tx, instance_rx) = unbounded::<InstanceRequest>();
     let instance_listener: Option<InstanceListener> = if smoke {

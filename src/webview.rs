@@ -510,11 +510,7 @@ impl GtkHandle {
     }
 }
 
-pub fn spawn(
-    events: Sender<GtkEvent>,
-    downloads_dir: PathBuf,
-    notifications_enabled: bool,
-) -> Result<GtkHandle> {
+pub fn spawn(events: Sender<GtkEvent>, downloads_dir: PathBuf) -> Result<GtkHandle> {
     let (command_tx, command_rx) = unbounded::<GtkCommand>();
     let handle_tx = command_tx.clone();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
@@ -540,7 +536,6 @@ pub fn spawn(
                 download_layout: Rc::new(RefCell::new(DownloadLayout::new(downloads_dir))),
                 downloads: Rc::new(RefCell::new(HashMap::new())),
                 cancelled_downloads: Rc::new(RefCell::new(HashSet::new())),
-                notifications_enabled,
                 entries: HashMap::new(),
                 x11,
                 paste: paste.clone(),
@@ -604,7 +599,6 @@ struct GtkState {
     download_layout: Rc<RefCell<DownloadLayout>>,
     downloads: Rc<RefCell<HashMap<String, webkit2gtk::Download>>>,
     cancelled_downloads: Rc<RefCell<HashSet<String>>>,
-    notifications_enabled: bool,
     entries: HashMap<String, WebEntry>,
     x11: X11,
     paste: Rc<RefCell<PasteQueue>>,
@@ -825,7 +819,6 @@ fn handle_command(command: GtkCommand, state: &mut GtkState) {
                 state.download_layout.clone(),
                 state.downloads.clone(),
                 state.cancelled_downloads.clone(),
-                state.notifications_enabled,
                 state.paste.clone(),
                 media_actions,
                 state.battery_saver,
@@ -1445,7 +1438,6 @@ fn create_entry(
     download_layout: Rc<RefCell<DownloadLayout>>,
     download_registry: Rc<RefCell<HashMap<String, webkit2gtk::Download>>>,
     cancelled_downloads: Rc<RefCell<HashSet<String>>>,
-    notifications_enabled: bool,
     paste: Rc<RefCell<PasteQueue>>,
     media_actions: bool,
     battery_saver: bool,
@@ -1549,7 +1541,6 @@ fn create_entry(
         &webview,
         account_id,
         events.clone(),
-        notifications_enabled,
         window.clone(),
         media_enabled.clone(),
         content_focused.clone(),
@@ -3291,7 +3282,6 @@ fn connect_webview_signals(
     webview: &webkit2gtk::WebView,
     account_id: &str,
     events: Sender<GtkEvent>,
-    notifications_enabled: bool,
     parent_window: gtk::Window,
     media_enabled: Rc<Cell<bool>>,
     content_focused: Rc<Cell<bool>>,
@@ -3521,7 +3511,7 @@ fn connect_webview_signals(
         };
         let host = origin.as_deref().and_then(origin_host);
 
-        match permission_action(origin.as_deref(), kind, notifications_enabled) {
+        match permission_action(origin.as_deref(), kind) {
             PermissionAction::Allow => {
                 request.allow();
                 true
@@ -3631,18 +3621,18 @@ enum PermissionAction {
 /// Pure permission policy so the security rules can be tested without GTK.
 /// Only WhatsApp pages may request anything, and user media always needs an
 /// explicit native confirmation.
-fn permission_action(
-    origin: Option<&str>,
-    kind: PermissionKind,
-    notifications_enabled: bool,
-) -> PermissionAction {
+fn permission_action(origin: Option<&str>, kind: PermissionKind) -> PermissionAction {
     if !is_whatsapp_origin(origin) {
         return PermissionAction::Deny;
     }
     match kind {
         PermissionKind::UserMedia => PermissionAction::Prompt,
-        PermissionKind::Notifications if notifications_enabled => PermissionAction::Allow,
-        PermissionKind::Notifications | PermissionKind::Other => PermissionAction::Deny,
+        // WebKit keeps the permission grant stable for the page's lifetime; the
+        // native notification path gates every show-notification event through
+        // the live settings instead, so toggling notifications works without a
+        // restart and never exposes an unwanted notification.
+        PermissionKind::Notifications => PermissionAction::Allow,
+        PermissionKind::Other => PermissionAction::Deny,
     }
 }
 
@@ -5337,62 +5327,42 @@ mod tests {
     #[test]
     fn only_whatsapp_origins_may_request_permissions() {
         assert_eq!(
-            permission_action(
-                Some("https://web.whatsapp.com/"),
-                PermissionKind::UserMedia,
-                true
-            ),
+            permission_action(Some("https://web.whatsapp.com/"), PermissionKind::UserMedia),
             PermissionAction::Prompt
         );
         assert_eq!(
             permission_action(
                 Some("https://web.whatsapp.com/"),
-                PermissionKind::Notifications,
-                true
+                PermissionKind::Notifications
             ),
             PermissionAction::Allow
         );
         assert_eq!(
-            permission_action(
-                Some("https://web.whatsapp.com/"),
-                PermissionKind::Notifications,
-                false
-            ),
-            PermissionAction::Deny
-        );
-        assert_eq!(
-            permission_action(
-                Some("https://example.com/"),
-                PermissionKind::UserMedia,
-                true
-            ),
+            permission_action(Some("https://example.com/"), PermissionKind::UserMedia),
             PermissionAction::Deny
         );
         assert_eq!(
             permission_action(
                 Some("https://web.whatsapp.com.evil.test/"),
-                PermissionKind::Notifications,
-                true
+                PermissionKind::Notifications
             ),
             PermissionAction::Deny
         );
         assert_eq!(
-            permission_action(None, PermissionKind::UserMedia, true),
+            permission_action(None, PermissionKind::UserMedia),
             PermissionAction::Deny
         );
         assert_eq!(
             permission_action(
                 Some("http://web.whatsapp.com/"),
-                PermissionKind::Notifications,
-                true
+                PermissionKind::Notifications
             ),
             PermissionAction::Deny
         );
         assert_eq!(
             permission_action(
                 Some("http://flows.whatsapp.net/x"),
-                PermissionKind::UserMedia,
-                true
+                PermissionKind::UserMedia
             ),
             PermissionAction::Deny
         );
@@ -5401,18 +5371,13 @@ mod tests {
     #[test]
     fn unrelated_permissions_are_denied_even_on_whatsapp() {
         assert_eq!(
-            permission_action(
-                Some("https://web.whatsapp.com/"),
-                PermissionKind::Other,
-                true
-            ),
+            permission_action(Some("https://web.whatsapp.com/"), PermissionKind::Other),
             PermissionAction::Deny
         );
         assert_eq!(
             permission_action(
                 Some("https://flows.whatsapp.net/flows/cache_management/"),
-                PermissionKind::Other,
-                true
+                PermissionKind::Other
             ),
             PermissionAction::Deny
         );

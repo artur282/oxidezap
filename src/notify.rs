@@ -134,15 +134,10 @@ fn truncate(text: &str, max_chars: usize) -> String {
     truncated
 }
 
-/// Central Do Not Disturb gate shared by every native notification call site.
-/// Message and connection notifications additionally apply per-account mute and
-/// sound preferences in [`Settings`].
-pub fn do_not_disturb_suppressed(settings: &Settings, now: SystemTime) -> bool {
-    settings.do_not_disturb.is_active(now)
-}
-
-/// Gate for notifications that already honor the global switch, such as
-/// downloads, connection events, and message events.
+/// Central gate for every native notification: the global notifications switch
+/// and the recurring or temporary Do Not Disturb state. Message and connection
+/// notifications additionally apply per-account mute and sound preferences in
+/// [`Settings`].
 pub fn notifications_allowed(settings: &Settings, now: SystemTime) -> bool {
     settings.native_notifications_enabled_at(now)
 }
@@ -311,11 +306,9 @@ mod tests {
         let now = SystemTime::now();
         let mut settings = Settings::default();
         assert!(notifications_allowed(&settings, now));
-        assert!(!do_not_disturb_suppressed(&settings, now));
 
         settings.notifications = false;
         assert!(!notifications_allowed(&settings, now));
-        assert!(!do_not_disturb_suppressed(&settings, now));
 
         settings.notifications = true;
         settings.do_not_disturb = DoNotDisturbSettings {
@@ -323,7 +316,6 @@ mod tests {
             ..DoNotDisturbSettings::default()
         };
         assert!(!notifications_allowed(&settings, now));
-        assert!(do_not_disturb_suppressed(&settings, now));
     }
 
     #[test]

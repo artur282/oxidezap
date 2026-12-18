@@ -326,6 +326,20 @@ fn effective_content_focus(requested: bool, locked: bool, hidden: bool, window_o
     requested && !locked && !hidden && window_open
 }
 
+fn autostart_should_apply(applied: Option<bool>, desired: bool) -> bool {
+    applied != Some(desired)
+}
+
+/// Accounts visible right before a privacy action: present in the window map
+/// and not already hidden in the tray.
+fn visible_account_ids(account_ids: &HashSet<String>, hidden: &HashSet<String>) -> HashSet<String> {
+    account_ids
+        .iter()
+        .filter(|account_id| !hidden.contains(*account_id))
+        .cloned()
+        .collect()
+}
+
 fn hotkey_bindings(toggle: Shortcut, boss_key: &str, command_palette: &str) -> HotkeyBindings {
     HotkeyBindings::new(
         toggle,
@@ -1225,6 +1239,12 @@ pub struct AppModel {
     boss_hidden: Option<HashSet<String>>,
     boss_settings_hidden: bool,
     boss_onboarding_hidden: bool,
+    boss_downloads_hidden: bool,
+    /// Accounts visible when the lock started, restored after a successful
+    /// unlock instead of showing every configured window.
+    visible_before_lock: Option<HashSet<String>>,
+    /// Last value successfully written to the autostart desktop entry.
+    start_at_login_applied: Option<bool>,
 }
 
 impl AppModel {
@@ -1347,6 +1367,9 @@ impl AppModel {
             boss_hidden: None,
             boss_settings_hidden: false,
             boss_onboarding_hidden: false,
+            boss_downloads_hidden: false,
+            visible_before_lock: None,
+            start_at_login_applied: None,
         }
     }
 
@@ -2119,7 +2142,7 @@ impl AppModel {
                         "WhatsApp Web could not reconnect after {MAX_RECONNECT_ATTEMPTS} attempts"
                     ),
                 );
-                if !notify::do_not_disturb_suppressed(&self.settings, SystemTime::now()) {
+                if self.system_notification_allowed() {
                     notify::notify(
                         t!("Could not reconnect WhatsApp Web"),
                         &tr!(
@@ -2143,7 +2166,7 @@ impl AppModel {
                 account_id = %account_id,
                 "manual WhatsApp Web reload skipped while a download is active"
             );
-            if notify::notifications_allowed(&self.settings, SystemTime::now()) {
+            if self.system_notification_allowed() {
                 let content = self.notification_policy().system(
                     self.locked,
                     t!("Download in progress"),
@@ -2476,7 +2499,7 @@ impl AppModel {
                         DiagnosticLevel::Warning,
                         "Voice and video calls are unavailable: this WebKitGTK build lacks WebRTC or SharedArrayBuffer support",
                     );
-                    if notify::notifications_allowed(&self.settings, SystemTime::now()) {
+                    if self.system_notification_allowed() {
                         let content = self.notification_policy().system(
                             self.locked,
                             t!("Calls unavailable"),
@@ -2505,7 +2528,7 @@ impl AppModel {
                 if let Some(tracker) = self.connection.get_mut(&account_id) {
                     tracker.on_reload_blocked();
                 }
-                if notify::notifications_allowed(&self.settings, SystemTime::now()) {
+                if self.system_notification_allowed() {
                     let content = self.notification_policy().system(
                         self.locked,
                         t!("Download in progress"),
@@ -2576,7 +2599,7 @@ impl AppModel {
                 if self.downloads.start(record) {
                     self.save_downloads();
                 }
-                if notify::notifications_allowed(&self.settings, SystemTime::now()) {
+                if self.system_notification_allowed() {
                     let folder = path
                         .parent()
                         .map(|parent| parent.display().to_string())
@@ -2631,7 +2654,7 @@ impl AppModel {
                         debug!(%id, "ignored a late completion for a cancelled download");
                     } else if self.downloads.finish(&id, success, cancelled, now_millis()) {
                         self.save_downloads();
-                        if notify::notifications_allowed(&self.settings, SystemTime::now()) {
+                        if self.system_notification_allowed() {
                             self.notify_download_outcome(&record, success, cancelled);
                         }
                     }
@@ -2650,7 +2673,7 @@ impl AppModel {
                     DiagnosticLevel::Warning,
                     format!("A download could not start: {reason}"),
                 );
-                if notify::notifications_allowed(&self.settings, SystemTime::now()) {
+                if self.system_notification_allowed() {
                     let content = self.notification_policy().system(
                         self.locked,
                         t!("Download could not start"),
@@ -2665,7 +2688,7 @@ impl AppModel {
                     DiagnosticLevel::Warning,
                     format!("A download retry failed: {message}"),
                 );
-                if notify::notifications_allowed(&self.settings, SystemTime::now()) {
+                if self.system_notification_allowed() {
                     let content = self.notification_policy().system(
                         self.locked,
                         t!("Download could not be retried"),
@@ -2683,7 +2706,7 @@ impl AppModel {
                     DiagnosticLevel::Warning,
                     format!("A media action failed: {message}"),
                 );
-                if self.settings.notifications {
+                if self.system_notification_allowed() {
                     let content = self.notification_policy().system(
                         self.locked,
                         t!("Media action failed"),
@@ -2694,7 +2717,7 @@ impl AppModel {
             }
             GtkEvent::MediaCopied { account_id } => {
                 debug!(%account_id, "copied a WhatsApp image to the clipboard");
-                if self.settings.notifications {
+                if self.system_notification_allowed() {
                     let content = self.notification_policy().system(
                         self.locked,
                         t!("Image copied"),
@@ -2704,16 +2727,18 @@ impl AppModel {
                 }
             }
             GtkEvent::ShareAttached { account_id, count } => {
-                let name = self.account_name(&account_id);
-                let noun = if count == 1 { "file" } else { "files" };
-                let content = self.notification_policy().system(
-                    self.locked,
-                    "Attached for review",
-                    &format!(
-                        "{count} {noun} attached to {name}. Check the WhatsApp preview before sending."
-                    ),
-                );
-                notify::notify_content(content, Some(&self.paths.runtime_icon()));
+                if self.system_notification_allowed() {
+                    let name = self.account_name(&account_id);
+                    let noun = if count == 1 { "file" } else { "files" };
+                    let content = self.notification_policy().system(
+                        self.locked,
+                        "Attached for review",
+                        &format!(
+                            "{count} {noun} attached to {name}. Check the WhatsApp preview before sending."
+                        ),
+                    );
+                    notify::notify_content(content, Some(&self.paths.runtime_icon()));
+                }
                 debug!(%account_id, count, "queued shared files for the attachment preview");
             }
             GtkEvent::ShareRejected {
@@ -2721,12 +2746,14 @@ impl AppModel {
                 message,
             } => {
                 warn!(%account_id, "a shared file was rejected");
-                let content = self.notification_policy().system(
-                    self.locked,
-                    "Could not attach the file",
-                    &message,
-                );
-                notify::notify_content(content, Some(&self.paths.runtime_icon()));
+                if self.system_notification_allowed() {
+                    let content = self.notification_policy().system(
+                        self.locked,
+                        "Could not attach the file",
+                        &message,
+                    );
+                    notify::notify_content(content, Some(&self.paths.runtime_icon()));
+                }
             }
             GtkEvent::OpenExternal { url } => {
                 Self::open_external(cx, &url);
@@ -2777,7 +2804,7 @@ impl AppModel {
                             ),
                         );
                         self.gtk.hide(&account_id);
-                        if !notify::do_not_disturb_suppressed(&self.settings, SystemTime::now()) {
+                        if self.system_notification_allowed() {
                             notify::notify(
                                 t!("WhatsApp Web crashed"),
                                 &tr!(
@@ -2837,7 +2864,7 @@ impl AppModel {
                 error!(account_id = %account_id, message = %message, "WebKit error");
                 self.errors
                     .record(DiagnosticLevel::Error, format!("WebKit error: {message}"));
-                if !notify::do_not_disturb_suppressed(&self.settings, SystemTime::now()) {
+                if self.system_notification_allowed() {
                     let content = self.notification_policy().system(
                         self.locked,
                         t!("WhatsApp Web could not start"),
@@ -2984,12 +3011,14 @@ impl AppModel {
                 }
             }
             Err(message) => {
-                let content = self.notification_policy().system(
-                    self.locked,
-                    "Could not attach the file",
-                    &message,
-                );
-                notify::notify_content(content, Some(&self.paths.runtime_icon()));
+                if self.system_notification_allowed() {
+                    let content = self.notification_policy().system(
+                        self.locked,
+                        "Could not attach the file",
+                        &message,
+                    );
+                    notify::notify_content(content, Some(&self.paths.runtime_icon()));
+                }
             }
         }
     }
@@ -3098,7 +3127,7 @@ impl AppModel {
             return;
         };
         let Some(url) = record.retry_url().map(str::to_string) else {
-            if !notify::do_not_disturb_suppressed(&self.settings, SystemTime::now()) {
+            if self.system_notification_allowed() {
                 let content = self.notification_policy().system(
                     self.locked,
                     t!("Retry unavailable"),
@@ -3793,18 +3822,29 @@ impl AppModel {
         if !should_begin_lock(self.locked, trigger, &self.settings.lock) {
             return;
         }
+        let all_accounts: HashSet<String> = self.account_windows.keys().cloned().collect();
+        self.visible_before_lock = Some(visible_account_ids(&all_accounts, &self.hidden_accounts));
         self.locked = true;
         self.boss_hidden = None;
         self.boss_settings_hidden = false;
         self.boss_onboarding_hidden = false;
+        self.boss_downloads_hidden = false;
         self.pending_settings = false;
         self.pending_onboarding = false;
-        // The privacy screen shows only the lock window. Closing the settings
-        // window does not discard preferences: every change is already saved.
+        self.pending_downloads = false;
+        self.pending_command_palette = false;
+        // The privacy screen shows only the lock window. Closing the auxiliary
+        // windows does not discard preferences: every change is already saved.
         if let Some(handle) = self.settings_window.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
         if let Some(handle) = self.onboarding_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        if let Some(handle) = self.downloads_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        if let Some(handle) = self.command_palette.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
         let ids: Vec<String> = self.account_windows.keys().cloned().collect();
@@ -3827,9 +3867,23 @@ impl AppModel {
         if let Some(handle) = self.lock_window.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
-        self.show_all(cx);
+        self.restore_after_unlock(cx);
         self.update_tray();
         true
+    }
+
+    /// Restores the accounts that were visible before the lock, leaving ones
+    /// the user had already hidden in the tray hidden.
+    fn restore_after_unlock(&mut self, cx: &mut Context<Self>) {
+        if let Some(visible) = self.visible_before_lock.take() {
+            for account_id in visible {
+                if self.account_windows.contains_key(&account_id) {
+                    self.show_account_window(&account_id, cx);
+                }
+            }
+        } else {
+            self.show_all(cx);
+        }
     }
 
     pub fn toggle_visibility(&mut self, cx: &mut Context<Self>) {
@@ -3864,6 +3918,9 @@ impl AppModel {
             if std::mem::take(&mut self.boss_onboarding_hidden) {
                 self.open_onboarding_window(cx);
             }
+            if std::mem::take(&mut self.boss_downloads_hidden) {
+                self.open_downloads_window(cx);
+            }
             self.update_tray();
             return;
         }
@@ -3891,6 +3948,20 @@ impl AppModel {
             self.pending_onboarding = false;
             pending
         };
+        self.boss_downloads_hidden = if let Some(handle) = self.downloads_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            true
+        } else {
+            let pending = self.pending_downloads;
+            self.pending_downloads = false;
+            pending
+        };
+        // The command palette is transient; dismiss it instead of restoring
+        // it after the boss key toggles back.
+        if let Some(handle) = self.command_palette.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        self.pending_command_palette = false;
         let ids: Vec<String> = self.account_windows.keys().cloned().collect();
         for id in ids {
             self.hide_account_window(&id, cx);
@@ -3902,6 +3973,7 @@ impl AppModel {
         self.boss_hidden = None;
         self.boss_settings_hidden = false;
         self.boss_onboarding_hidden = false;
+        self.boss_downloads_hidden = false;
         let ids: Vec<String> = self.account_windows.keys().cloned().collect();
         for id in ids {
             self.hide_account_window(&id, cx);
@@ -3913,6 +3985,7 @@ impl AppModel {
         self.boss_hidden = None;
         self.boss_settings_hidden = false;
         self.boss_onboarding_hidden = false;
+        self.boss_downloads_hidden = false;
         if self.locked {
             self.open_lock_window(cx);
             return;
@@ -4608,15 +4681,19 @@ impl AppModel {
             if let Some(handle) = self.lock_window.take() {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
-            self.show_all(cx);
+            self.restore_after_unlock(cx);
         }
     }
 
     fn apply_settings(&mut self, cx: &mut Context<Self>) {
         self.save_settings(cx);
         crate::i18n::set_language(self.settings.language);
-        if let Err(error) = autostart::apply(self.settings.start_at_login, &self.paths) {
-            warn!(%error, "could not update the autostart entry");
+        let start_at_login = self.settings.start_at_login;
+        if autostart_should_apply(self.start_at_login_applied, start_at_login) {
+            match autostart::apply(start_at_login, &self.paths) {
+                Ok(()) => self.start_at_login_applied = Some(start_at_login),
+                Err(error) => warn!(%error, "could not update the autostart entry"),
+            }
         }
         for account_id in self
             .settings
@@ -4766,6 +4843,13 @@ impl AppModel {
             );
         }
         self.badge.set(unread);
+    }
+
+    /// Central gate for every native system notification (downloads, shares,
+    /// media actions, crash recovery, errors). Honors the global notifications
+    /// switch, Do Not Disturb, and recurring quiet hours.
+    fn system_notification_allowed(&self) -> bool {
+        notify::notifications_allowed(&self.settings, SystemTime::now())
     }
 
     fn should_notify(&mut self, title: &str, body: &str) -> bool {
@@ -5240,7 +5324,7 @@ fn open_account_window_deferred(model: Entity<AppModel>, account_id: String, cx:
             let icon = model.read(cx).paths.runtime_icon();
             let notify_allowed = {
                 let model = model.read(cx);
-                !notify::do_not_disturb_suppressed(&model.settings, SystemTime::now())
+                notify::notifications_allowed(&model.settings, SystemTime::now())
             };
             if notify_allowed {
                 let content = model.read(cx).notification_policy().system(
@@ -6314,6 +6398,25 @@ mod tests {
         assert!(error.contains("ambiguous"), "{error}");
         assert!(error.contains("Work (a)"), "{error}");
         assert!(error.contains("work (b)"), "{error}");
+    }
+
+    #[test]
+    fn lock_snapshots_only_previously_visible_accounts() {
+        let accounts: HashSet<String> = ["a", "b", "c"].into_iter().map(str::to_string).collect();
+        let hidden: HashSet<String> = ["b"].into_iter().map(str::to_string).collect();
+        let visible = visible_account_ids(&accounts, &hidden);
+        assert_eq!(visible.len(), 2);
+        assert!(visible.contains("a") && visible.contains("c"));
+        assert!(!visible.contains("b"));
+    }
+
+    #[test]
+    fn autostart_is_only_rewritten_when_the_preference_changes() {
+        assert!(autostart_should_apply(None, false));
+        assert!(autostart_should_apply(None, true));
+        assert!(!autostart_should_apply(Some(false), false));
+        assert!(!autostart_should_apply(Some(true), true));
+        assert!(autostart_should_apply(Some(true), false));
     }
 
     #[test]
