@@ -305,10 +305,10 @@ fn register(
             GrabMode::ASYNC,
             GrabMode::ASYNC,
         );
-        if let Ok(cookie) = cookie {
-            if cookie.check().is_ok() {
-                successes += 1;
-            }
+        if let Ok(cookie) = cookie
+            && cookie.check().is_ok()
+        {
+            successes += 1;
         }
     }
     if successes == 0 {

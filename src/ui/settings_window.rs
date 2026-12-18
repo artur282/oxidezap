@@ -377,59 +377,60 @@ impl SettingsWindow {
             let appearance =
                 appearance_summary(settings.effective_theme(&id), settings.effective_zoom(&id));
 
-            if let Some((renaming_id, field)) = &self.renaming {
-                if renaming_id == &id {
-                    let field = field.clone();
-                    let save_id = id.clone();
-                    let cancel_id = id.clone();
-                    list = list.child(
-                        card(theme).child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(12.))
-                                .child(avatar(&identity.label, theme))
-                                .child(field)
-                                .child(button(
-                                    SharedString::from(format!("rename-save-{save_id}")),
-                                    t!("Save"),
-                                    theme,
-                                    true,
-                                    cx.listener(move |this, _event, _window, cx| {
-                                        let Some((account_id, field)) = this.renaming.take() else {
-                                            return;
-                                        };
-                                        let name = field.read(cx).content().to_string();
-                                        this.model.update(cx, |model, cx| {
-                                            model.rename_account(&account_id, &name, cx);
-                                        });
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(button(
-                                    SharedString::from(format!("rename-cancel-{cancel_id}")),
-                                    t!("Cancel"),
-                                    theme,
-                                    false,
-                                    cx.listener(|this, _event, _window, cx| {
-                                        this.renaming = None;
-                                        cx.notify();
-                                    }),
-                                )),
-                        ),
-                    );
-                    continue;
-                }
+            if let Some((renaming_id, field)) = &self.renaming
+                && renaming_id == &id
+            {
+                let field = field.clone();
+                let save_id = id.clone();
+                let cancel_id = id.clone();
+                list = list.child(
+                    card(theme).child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(avatar(&identity.label, theme))
+                            .child(field)
+                            .child(button(
+                                SharedString::from(format!("rename-save-{save_id}")),
+                                t!("Save"),
+                                theme,
+                                true,
+                                cx.listener(move |this, _event, _window, cx| {
+                                    let Some((account_id, field)) = this.renaming.take() else {
+                                        return;
+                                    };
+                                    let name = field.read(cx).content().to_string();
+                                    this.model.update(cx, |model, cx| {
+                                        model.rename_account(&account_id, &name, cx);
+                                    });
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(button(
+                                SharedString::from(format!("rename-cancel-{cancel_id}")),
+                                t!("Cancel"),
+                                theme,
+                                false,
+                                cx.listener(|this, _event, _window, cx| {
+                                    this.renaming = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+                );
+                continue;
             }
 
-            if let Some(edit) = &self.identity_edit {
-                if edit.account_id == id {
-                    let edit = edit.clone();
-                    let save_id = id.clone();
-                    let reset_id = id.clone();
-                    let cancel_id = id.clone();
-                    let error = edit.error.clone();
-                    list = list.child(
+            if let Some(edit) = &self.identity_edit
+                && edit.account_id == id
+            {
+                let edit = edit.clone();
+                let save_id = id.clone();
+                let reset_id = id.clone();
+                let cancel_id = id.clone();
+                let error = edit.error.clone();
+                list = list.child(
                         card(theme)
                             .child(
                                 div()
@@ -515,8 +516,7 @@ impl SettingsWindow {
                                     )),
                             ),
                     );
-                    continue;
-                }
+                continue;
             }
 
             if self.remove_confirm.as_deref() == Some(id.as_str()) {

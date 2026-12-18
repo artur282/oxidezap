@@ -45,11 +45,7 @@ impl AttemptThrottle {
     /// lockout is active.
     pub fn remaining(&self, now: Instant) -> Option<Duration> {
         let until = self.locked_until?;
-        if now < until {
-            Some(until - now)
-        } else {
-            None
-        }
+        if now < until { Some(until - now) } else { None }
     }
 
     /// Clears the failure count and any active lockout after a valid unlock.

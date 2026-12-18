@@ -1436,10 +1436,10 @@ impl AppModel {
 
         let initial_action = self.initial_action.take();
 
-        if let Some(InstanceMessage::OpenAccount(query)) = &initial_action {
-            if let Ok(account_id) = resolve_account(&self.settings, query) {
-                self.settings.active_account = Some(account_id);
-            }
+        if let Some(InstanceMessage::OpenAccount(query)) = &initial_action
+            && let Ok(account_id) = resolve_account(&self.settings, query)
+        {
+            self.settings.active_account = Some(account_id);
         }
         if let Some(InstanceMessage::OpenChat { account, chat }) = &initial_action {
             let account_id = match account {
@@ -2401,10 +2401,10 @@ impl AppModel {
         match event {
             GtkEvent::Ready { account_id, xid } => {
                 self.views.mark_loaded(&account_id);
-                if let Some(smoke) = &mut self.smoke {
-                    if smoke.account_id == account_id {
-                        smoke.gtk_xid = Some(xid);
-                    }
+                if let Some(smoke) = &mut self.smoke
+                    && smoke.account_id == account_id
+                {
+                    smoke.gtk_xid = Some(xid);
                 }
                 // The GPUI window may have activated while the GTK view was
                 // still being created, losing the earlier command. Read the
@@ -2463,10 +2463,11 @@ impl AppModel {
                         self.gtk.paste_paths(&account_id, paths);
                     }
                     self.refresh_account_window(&account_id, cx);
-                    if let Some(smoke) = &mut self.smoke {
-                        if smoke.account_id == account_id && smoke.loaded_at.is_none() {
-                            smoke.loaded_at = Some(Instant::now());
-                        }
+                    if let Some(smoke) = &mut self.smoke
+                        && smoke.account_id == account_id
+                        && smoke.loaded_at.is_none()
+                    {
+                        smoke.loaded_at = Some(Instant::now());
                     }
                 }
                 LoadState::Redirected | LoadState::Committed => {}
@@ -4029,10 +4030,10 @@ impl AppModel {
         self.hidden_accounts.insert(account_id.to_string());
         self.set_content_focus(account_id, false);
         self.hidden_since.mark_hidden(account_id, Instant::now());
-        if let Some(xid) = self.account_xids.get(account_id).copied() {
-            if let Err(error) = self.x11.unmap(xid) {
-                warn!(%error, "could not hide the GPUI window");
-            }
+        if let Some(xid) = self.account_xids.get(account_id).copied()
+            && let Err(error) = self.x11.unmap(xid)
+        {
+            warn!(%error, "could not hide the GPUI window");
         }
         self.gtk.hide(account_id);
         if !self.locked {
@@ -4928,10 +4929,10 @@ impl AppModel {
         self.x11.tag_account(xid, account_id)?;
         self.account_xids.insert(account_id.to_string(), xid);
         self.apply_window_modes(account_id, xid);
-        if self.hidden_accounts.contains(account_id) {
-            if let Err(error) = self.x11.unmap(xid) {
-                warn!(account_id = %account_id, %error, "could not hide the tagged GPUI window");
-            }
+        if self.hidden_accounts.contains(account_id)
+            && let Err(error) = self.x11.unmap(xid)
+        {
+            warn!(account_id = %account_id, %error, "could not hide the tagged GPUI window");
         }
         Ok(AccountTag::Tagged)
     }

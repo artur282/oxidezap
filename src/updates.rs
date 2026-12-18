@@ -639,11 +639,11 @@ fn save_cache(path: &Path, cache: &UpdateCache) {
             return;
         }
     };
-    if let Some(parent) = path.parent() {
-        if let Err(error) = crate::paths::create_private_dir(parent) {
-            debug!(%error, "could not create the update cache directory");
-            return;
-        }
+    if let Some(parent) = path.parent()
+        && let Err(error) = crate::paths::create_private_dir(parent)
+    {
+        debug!(%error, "could not create the update cache directory");
+        return;
     }
     let temporary = path.with_extension("json.tmp");
     if let Err(error) = crate::paths::write_private_file(&temporary, &data) {

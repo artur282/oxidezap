@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{anyhow, Context, Result};
-use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
-use glib::translate::{from_glib_full, ToGlibPtr, ToGlibPtrMut};
+use anyhow::{Context, Result, anyhow};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
+use glib::translate::{ToGlibPtr, ToGlibPtrMut, from_glib_full};
 use gtk::prelude::*;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -28,14 +28,14 @@ use x11rb::protocol::xproto::{
 };
 
 use crate::app::downloads::{
-    discard_empty_reservation, sanitize_filename, DownloadLayout, DOWNLOAD_PROGRESS_INTERVAL,
+    DOWNLOAD_PROGRESS_INTERVAL, DownloadLayout, discard_empty_reservation, sanitize_filename,
 };
 use crate::links::{self, LinkAction};
 use crate::paths::Paths;
 use crate::settings::performance::PerformanceCadence;
 use crate::settings::storage::{self, StorageOperation};
 use crate::settings::{
-    validate_custom_css, AppearanceSettings, ProxyMode, ProxySettings, WritingSettings,
+    AppearanceSettings, ProxyMode, ProxySettings, WritingSettings, validate_custom_css,
 };
 use crate::sound_stickers::{self, MESSAGE_HANDLER};
 use crate::unread::parse_unread;
@@ -599,11 +599,11 @@ pub fn spawn(events: Sender<GtkEvent>, downloads_dir: PathBuf) -> Result<GtkHand
 
             let sync_state = state.clone();
             glib::timeout_add_local(Duration::from_millis(100), move || {
-                if let Ok(mut state) = sync_state.try_borrow_mut() {
-                    if state.last_overlay_sync.elapsed() >= state.cadence.overlay_sync {
-                        state.last_overlay_sync = Instant::now();
-                        sync_overlays(&mut state);
-                    }
+                if let Ok(mut state) = sync_state.try_borrow_mut()
+                    && state.last_overlay_sync.elapsed() >= state.cadence.overlay_sync
+                {
+                    state.last_overlay_sync = Instant::now();
+                    sync_overlays(&mut state);
                 }
                 glib::ControlFlow::Continue
             });
@@ -871,12 +871,10 @@ fn handle_command(command: GtkCommand, state: &mut GtkState) {
                     state.entries.insert(account_id.clone(), entry);
                     if let Some((width, height)) =
                         state.pending_composition_bounds.remove(&account_id)
+                        && let Some(entry) = state.entries.get(&account_id)
+                        && entry.composition_xid.is_some()
                     {
-                        if let Some(entry) = state.entries.get(&account_id) {
-                            if entry.composition_xid.is_some() {
-                                apply_embedded_bounds(entry, width, height);
-                            }
-                        }
+                        apply_embedded_bounds(entry, width, height);
                     }
                     state.proxy = proxy;
                     state.appearance = appearance;
@@ -987,17 +985,15 @@ fn handle_command(command: GtkCommand, state: &mut GtkState) {
             if saver_changed || poll_changed {
                 let poll_script = connection_poll_script(cadence.connection_report);
                 for entry in state.entries.values() {
-                    if saver_changed {
-                        if let Some(manager) = entry.webview.user_content_manager() {
-                            apply_user_stylesheets(
-                                &manager,
-                                &state.appearance,
-                                crate::settings::reduce_motion_active(
-                                    battery_saver,
-                                    state.reduce_motion,
-                                ),
-                            );
-                        }
+                    if saver_changed && let Some(manager) = entry.webview.user_content_manager() {
+                        apply_user_stylesheets(
+                            &manager,
+                            &state.appearance,
+                            crate::settings::reduce_motion_active(
+                                battery_saver,
+                                state.reduce_motion,
+                            ),
+                        );
                     }
                     entry.webview.evaluate_javascript(
                         &poll_script,
@@ -1091,11 +1087,11 @@ fn handle_command(command: GtkCommand, state: &mut GtkState) {
             }
         }
         GtkCommand::SetScale { account_id, scale } => {
-            if let Some(entry) = state.entries.get_mut(&account_id) {
-                if (entry.scale - scale).abs() > f32::EPSILON {
-                    entry.scale = scale;
-                    entry.last_geometry = None;
-                }
+            if let Some(entry) = state.entries.get_mut(&account_id)
+                && (entry.scale - scale).abs() > f32::EPSILON
+            {
+                entry.scale = scale;
+                entry.last_geometry = None;
             }
         }
         GtkCommand::LoadUrl { account_id, url } => {
@@ -2387,7 +2383,7 @@ fn decode_media_chunk(data: &str, received: u64, expected: u64) -> Result<Vec<u8
     if data.len() > MEDIA_MAX_CHUNK_BASE64 {
         return Err(MediaRejection::TooLarge);
     }
-    if data.len() % 4 != 0
+    if !data.len().is_multiple_of(4)
         || !data
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))

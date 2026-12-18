@@ -207,10 +207,11 @@ impl X11 {
     /// points at the live window after a recreation.
     pub fn tag_account(&self, window: Window, account_id: &str) -> Result<()> {
         for other in self.children()? {
-            if other != window && self.account_for(other).as_deref() == Some(account_id) {
-                if let Ok(cookie) = self.conn.delete_property(other, self.account_atom) {
-                    let _ = cookie.check();
-                }
+            if other != window
+                && self.account_for(other).as_deref() == Some(account_id)
+                && let Ok(cookie) = self.conn.delete_property(other, self.account_atom)
+            {
+                let _ = cookie.check();
             }
         }
         self.set_string(window, self.account_atom, account_id)?;

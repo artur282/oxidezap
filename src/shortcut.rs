@@ -240,10 +240,10 @@ fn parse_key(input: &str) -> Result<ShortcutKey, ShortcutError> {
         return Ok(ShortcutKey::Named(key));
     }
 
-    if let Some(number) = lower.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()) {
-        if (1..=24).contains(&number) {
-            return Ok(ShortcutKey::Function(number));
-        }
+    if let Some(number) = lower.strip_prefix('f').and_then(|n| n.parse::<u8>().ok())
+        && (1..=24).contains(&number)
+    {
+        return Ok(ShortcutKey::Function(number));
     }
 
     let mut chars = input.chars();

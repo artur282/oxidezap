@@ -1950,7 +1950,10 @@ const SPANISH_KEYS: &[(&str, &str)] = &[
         "Too many incorrect attempts. Try again in {seconds} s.",
         "Demasiados intentos incorrectos. Vuelve a intentar en {seconds} s.",
     ),
-    ("Unsupported WebKitGTK version", "Versión de WebKitGTK no compatible"),
+    (
+        "Unsupported WebKitGTK version",
+        "Versión de WebKitGTK no compatible",
+    ),
     ("Restart now", "Reiniciar ahora"),
     ("Retry install", "Reintentar instalación"),
     (
