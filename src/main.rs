@@ -10,6 +10,7 @@ mod links;
 mod lock;
 mod notify;
 mod paths;
+mod secrets;
 mod settings;
 mod shortcut;
 mod single_instance;
@@ -444,11 +445,44 @@ fn main() -> Result<()> {
     }
 
     let settings_existed = paths.settings_file.exists();
-    let settings = if smoke {
+    let mut settings = if smoke {
         smoke_settings()
     } else {
         Settings::load_or_default(&paths.settings_file)
     };
+    let mut proxy_secret_error = None;
+    if !smoke
+        && (!settings.network.proxy.manual.username.is_empty()
+            || !settings.network.proxy.manual.password.is_empty())
+    {
+        let legacy_password = !settings.network.proxy.manual.password.is_empty();
+        let store = secrets::KeyringSecretStore::new();
+        match secrets::load_proxy_password(&mut settings, &store) {
+            Ok(secrets::ProxyPasswordLoad::MigratedLegacy) => {
+                if let Err(error) = settings.save(&paths.settings_file) {
+                    tracing::warn!(%error, "could not rewrite settings after migrating the proxy password");
+                }
+            }
+            Ok(secrets::ProxyPasswordLoad::None | secrets::ProxyPasswordLoad::FromKeyring) => {}
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "could not load the proxy password from the system keyring"
+                );
+                proxy_secret_error = Some(tr!(
+                    "Could not access the system keyring: {error}",
+                    error = error
+                ));
+                if legacy_password {
+                    // The password stays in memory for this session, but the
+                    // legacy plaintext must disappear from disk.
+                    if let Err(save_error) = settings.save(&paths.settings_file) {
+                        tracing::warn!(%save_error, "could not rewrite settings after removing the legacy proxy password");
+                    }
+                }
+            }
+        }
+    }
     let start_hidden = autostart && settings.start_at_login;
     let first_run = !smoke && !settings_existed;
 
@@ -529,6 +563,7 @@ fn main() -> Result<()> {
                 )
             });
             model.update(cx, |model, cx| {
+                model.set_proxy_secret_error(proxy_secret_error);
                 model.start_pump(cx);
                 model.start(cx);
             });

@@ -296,6 +296,7 @@ impl SettingsWindow {
         register_field_tab_stop(&proxy_port_field, cx);
         register_field_tab_stop(&proxy_username_field, cx);
         register_field_tab_stop(&proxy_password_field, cx);
+        let proxy_feedback = model.read(cx).proxy_secret_error().map(Notice::error);
         Self {
             model,
             section: SettingsSection::Accounts,
@@ -321,7 +322,7 @@ impl SettingsWindow {
             proxy_port_field,
             proxy_username_field,
             proxy_password_field,
-            proxy_feedback: None,
+            proxy_feedback,
             proxy_test_running: false,
             css_feedback: None,
             security_error: None,
@@ -3050,19 +3051,44 @@ impl SettingsWindow {
     }
 
     fn apply_network_proxy(&mut self, cx: &mut Context<Self>) {
-        match self.collect_proxy(cx) {
-            Ok(proxy) => {
-                self.model
-                    .update(cx, |model, cx| model.set_network_proxy(proxy, cx));
-                self.proxy_feedback = Some(Notice::success(t!(
-                    "Proxy settings saved. Reopen an account if the new route does not take effect.",
-                )));
-            }
+        let proxy = match self.collect_proxy(cx) {
+            Ok(proxy) => proxy,
             Err(error) => {
                 self.proxy_feedback = Some(Notice::error(error));
+                cx.notify();
+                return;
             }
-        }
+        };
+        self.proxy_feedback = None;
         cx.notify();
+        let proxy_for_store = proxy.manual.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::secrets::persist_keyring_proxy_credentials(&proxy_for_store)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.model
+                            .update(cx, |model, cx| model.set_network_proxy(proxy, cx));
+                        this.proxy_feedback = Some(Notice::success(t!(
+                            "Proxy settings saved. Reopen an account if the new route does not take effect.",
+                        )));
+                    }
+                    Err(error) => {
+                        this.proxy_feedback = Some(Notice::error(tr!(
+                            "Could not save the proxy password in the system keyring: {error}",
+                            error = error
+                        )));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn start_proxy_test(&mut self, cx: &mut Context<Self>) {
@@ -3209,7 +3235,7 @@ impl SettingsWindow {
                             username_field,
                         )))
                         .child(div().flex_1().child(labeled_field(t!("Password"),
-                            Some(SharedString::from(t!("Optional, stored as plain text"))),
+                            Some(SharedString::from(t!("Optional, stored in the system keyring"))),
                             theme,
                             password_field,
                         ))),
@@ -3218,7 +3244,7 @@ impl SettingsWindow {
                     div()
                         .text_size(theme.font_px(11.))
                         .text_color(theme.danger)
-                        .child(t!("Proxy credentials are stored as plain text in settings.json. The file is private (0600) and credentials are never logged or written to exports, but this build does not use a system keyring. Prefer a proxy that does not require a password.")),
+                        .child(t!("The proxy password is stored in the system keyring (Secret Service), never in settings.json, backups, or exports. If no keyring is available, applying a password fails with an error.")),
                 );
         }
 

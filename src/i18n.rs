@@ -495,6 +495,14 @@ const SPANISH_KEYS: &[(&str, &str)] = &[
         "No se pudo autenticar con el proxy SOCKS: {error}",
     ),
     (
+        "Could not access the system keyring: {error}",
+        "No se pudo acceder al llavero del sistema: {error}",
+    ),
+    (
+        "Could not save the proxy password in the system keyring: {error}",
+        "No se pudo guardar la contraseña del proxy en el llavero del sistema: {error}",
+    ),
+    (
         "Could not back up the current settings, so nothing was imported: {error}",
         "No se pudo hacer una copia de la configuración actual, así que no se importó nada: {error}",
     ),
@@ -956,8 +964,8 @@ const SPANISH_KEYS: &[(&str, &str)] = &[
         "Opcional, p. ej. Ctrl+Shift+K",
     ),
     (
-        "Optional, stored as plain text",
-        "Opcional, guardada como texto plano",
+        "Optional, stored in the system keyring",
+        "Opcional, se guarda en el llavero del sistema",
     ),
     ("Organize by account", "Organizar por cuenta"),
     (
@@ -1045,8 +1053,8 @@ const SPANISH_KEYS: &[(&str, &str)] = &[
     ("Preview text", "Texto de vista previa"),
     ("Progress", "Progreso"),
     (
-        "Proxy credentials are stored as plain text in settings.json. The file is private (0600) and credentials are never logged or written to exports, but this build does not use a system keyring. Prefer a proxy that does not require a password.",
-        "Las credenciales del proxy se guardan como texto plano en settings.json. El archivo es privado (0600) y las credenciales nunca se registran ni se escriben en exportaciones, pero esta compilación no usa un llavero del sistema. Prefiere un proxy que no requiera contraseña.",
+        "The proxy password is stored in the system keyring (Secret Service), never in settings.json, backups, or exports. If no keyring is available, applying a password fails with an error.",
+        "La contraseña del proxy se guarda en el llavero del sistema (Secret Service), nunca en settings.json, las copias de seguridad ni las exportaciones. Si no hay un llavero disponible, aplicar una contraseña falla con un error.",
     ),
     ("Proxy protocol", "Protocolo del proxy"),
     (
@@ -2218,6 +2226,12 @@ fn spanish_translation(key: &str) -> Option<&'static str> {
         "Could not authenticate with the SOCKS proxy: {error}" => {
             Some("No se pudo autenticar con el proxy SOCKS: {error}")
         }
+        "Could not access the system keyring: {error}" => {
+            Some("No se pudo acceder al llavero del sistema: {error}")
+        }
+        "Could not save the proxy password in the system keyring: {error}" => {
+            Some("No se pudo guardar la contraseña del proxy en el llavero del sistema: {error}")
+        }
         "Could not back up the current settings, so nothing was imported: {error}" => Some(
             "No se pudo hacer una copia de la configuración actual, así que no se importó nada: {error}",
         ),
@@ -2563,7 +2577,9 @@ fn spanish_translation(key: &str) -> Option<&'static str> {
         "Optional password" => Some("Contraseña opcional"),
         "Optional username" => Some("Usuario opcional"),
         "Optional, e.g. Ctrl+Shift+K" => Some("Opcional, p. ej. Ctrl+Shift+K"),
-        "Optional, stored as plain text" => Some("Opcional, guardada como texto plano"),
+        "Optional, stored in the system keyring" => {
+            Some("Opcional, se guarda en el llavero del sistema")
+        }
         "Organize by account" => Some("Organizar por cuenta"),
         "Other accounts will use the same theme and zoom overrides. Their sessions and window bounds are kept." => {
             Some(
@@ -2641,9 +2657,9 @@ fn spanish_translation(key: &str) -> Option<&'static str> {
         }
         "Preview text" => Some("Texto de vista previa"),
         "Progress" => Some("Progreso"),
-        "Proxy credentials are stored as plain text in settings.json. The file is private (0600) and credentials are never logged or written to exports, but this build does not use a system keyring. Prefer a proxy that does not require a password." => {
+        "The proxy password is stored in the system keyring (Secret Service), never in settings.json, backups, or exports. If no keyring is available, applying a password fails with an error." => {
             Some(
-                "Las credenciales del proxy se guardan como texto plano en settings.json. El archivo es privado (0600) y las credenciales nunca se registran ni se escriben en exportaciones, pero esta compilación no usa un llavero del sistema. Prefiere un proxy que no requiera contraseña.",
+                "La contraseña del proxy se guarda en el llavero del sistema (Secret Service), nunca en settings.json, las copias de seguridad ni las exportaciones. Si no hay un llavero disponible, aplicar una contraseña falla con un error.",
             )
         }
         "Proxy protocol" => Some("Protocolo del proxy"),

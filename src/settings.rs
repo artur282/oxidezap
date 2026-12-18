@@ -1235,10 +1235,11 @@ impl ProxyProtocol {
     }
 }
 
-/// A manually configured proxy endpoint. The password is stored in
-/// `settings.json` because this build has no keyring integration. The file is
-/// private (`0600`) and exports strip the credentials, but the value is still
-/// plain text on disk; the Settings UI warns about that explicitly.
+/// A manually configured proxy endpoint. The password is kept only in memory
+/// while the app is running and is persisted to the system keyring by
+/// `crate::secrets`; `settings.json`, backups, and exports never serialize
+/// it. Legacy settings files that still contain `password` are read once and
+/// migrated on startup.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ManualProxy {
@@ -1246,6 +1247,7 @@ pub struct ManualProxy {
     pub host: String,
     pub port: u16,
     pub username: String,
+    #[serde(skip_serializing)]
     pub password: String,
 }
 
@@ -1269,7 +1271,7 @@ impl ManualProxy {
     }
 
     /// Trims the host and username and drops a password that has no username,
-    /// so an abandoned edit cannot leave an orphan secret in the file.
+    /// so an abandoned edit cannot leave an orphan secret.
     pub fn normalize(&mut self) {
         self.host = self.host.trim().to_string();
         self.username = self.username.trim().to_string();
@@ -5727,9 +5729,49 @@ mod tests {
         };
 
         settings.save(&path).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(
+            !raw.contains("s3cret"),
+            "settings.json must not contain the password"
+        );
+        assert!(
+            raw.contains("alice"),
+            "the username remains in settings.json"
+        );
         let loaded = Settings::load(&path).unwrap();
-        assert_eq!(loaded, settings);
-        assert_eq!(loaded.network.proxy.manual.password, "s3cret");
+        assert_eq!(loaded.network.proxy.mode, ProxyMode::Manual);
+        assert_eq!(loaded.network.proxy.manual.host, "proxy.example");
+        assert_eq!(loaded.network.proxy.manual.port, 1080);
+        assert_eq!(loaded.network.proxy.manual.username, "alice");
+        assert!(loaded.network.proxy.manual.password.is_empty());
+    }
+
+    #[test]
+    fn legacy_plaintext_proxy_password_loads_once_and_disappears_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default();
+        settings.ensure_first_account();
+        settings.network.proxy = ProxySettings {
+            mode: ProxyMode::Manual,
+            manual: manual_proxy(
+                ProxyProtocol::Http,
+                "proxy.example",
+                3128,
+                "alice",
+                "legacy-secret",
+            ),
+        };
+        let mut value = serde_json::to_value(&settings).unwrap();
+        value["network"]["proxy"]["manual"]["password"] =
+            serde_json::Value::String("legacy-secret".to_string());
+        fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.network.proxy.manual.password, "legacy-secret");
+        loaded.save(&path).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("legacy-secret"), "{raw}");
     }
 
     #[test]

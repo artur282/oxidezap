@@ -1191,6 +1191,7 @@ pub struct AppModel {
     pending_window_bounds: RefCell<HashMap<String, SavedBounds>>,
     crash_recovery: HashMap<String, CrashRecovery>,
     connection: HashMap<String, ConnectionTracker>,
+    proxy_secret_error: Option<String>,
     active_downloads: HashMap<String, u32>,
     scales: HashMap<String, f32>,
     settings_window: Option<WindowHandle<SettingsWindow>>,
@@ -1331,6 +1332,7 @@ impl AppModel {
             pending_window_bounds: RefCell::new(HashMap::new()),
             crash_recovery: HashMap::new(),
             connection: HashMap::new(),
+            proxy_secret_error: None,
             active_downloads: HashMap::new(),
             scales: HashMap::new(),
             settings_window: None,
@@ -4455,12 +4457,36 @@ impl AppModel {
         self.apply_settings(cx);
     }
 
+    pub fn proxy_secret_error(&self) -> Option<String> {
+        self.proxy_secret_error.clone()
+    }
+
+    pub fn set_proxy_secret_error(&mut self, error: Option<String>) {
+        self.proxy_secret_error = error;
+    }
+
     pub fn set_network_proxy(&mut self, proxy: ProxySettings, cx: &mut Context<Self>) {
+        self.proxy_secret_error = None;
         if self.settings.network.proxy == proxy {
             return;
         }
         self.settings.network.proxy = proxy;
         self.apply_settings(cx);
+    }
+
+    /// Clears a previously keyring-stored proxy password after import or
+    /// reset replaces the credentials with the scrubbed defaults.
+    fn clear_stored_proxy_password(&self, had_secret: bool, cx: &mut Context<Self>) {
+        if !had_secret {
+            return;
+        }
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(error) = crate::secrets::clear_keyring_proxy_password() {
+                    warn!(%error, "could not clear the stored proxy password");
+                }
+            })
+            .detach();
     }
 
     pub fn set_shortcut(
@@ -4655,6 +4681,8 @@ impl AppModel {
     /// Replaces the settings with a validated import. Accounts that disappear
     /// keep their local WebKit profiles on disk; only their windows are closed.
     pub fn apply_imported_settings(&mut self, mut settings: Settings, cx: &mut Context<Self>) {
+        let had_proxy_secret = !self.settings.network.proxy.manual.username.is_empty()
+            || !self.settings.network.proxy.manual.password.is_empty();
         settings.normalize();
         let removed: Vec<String> = self
             .settings
@@ -4684,11 +4712,14 @@ impl AppModel {
         self.settings = settings;
         self.release_lock_without_password(cx);
         self.apply_settings(cx);
+        self.clear_stored_proxy_password(had_proxy_secret, cx);
     }
 
     /// Restores preference defaults while keeping the configured accounts (and
     /// therefore their WhatsApp sessions).
     pub fn reset_settings(&mut self, cx: &mut Context<Self>) {
+        let had_proxy_secret = !self.settings.network.proxy.manual.username.is_empty()
+            || !self.settings.network.proxy.manual.password.is_empty();
         let mut settings = Settings::default();
         settings.accounts = self.settings.accounts.clone();
         settings.active_account = self.settings.active_account.clone();
@@ -4696,6 +4727,7 @@ impl AppModel {
         self.settings = settings;
         self.release_lock_without_password(cx);
         self.apply_settings(cx);
+        self.clear_stored_proxy_password(had_proxy_secret, cx);
         // Defaults include an uncompleted guide, so a preferences reset makes
         // the first-run tour available again and opens it for review.
         self.open_onboarding_window(cx);

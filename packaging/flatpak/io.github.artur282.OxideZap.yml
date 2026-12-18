@@ -28,6 +28,8 @@ finish-args:
   # Native notifications use org.freedesktop.Notifications through the
   # filtered session bus.
   - --talk-name=org.freedesktop.Notifications
+  # The manual proxy password is stored through the Secret Service keyring.
+  - --talk-name=org.freedesktop.secrets
   # StatusNotifierItem registration. Flatpak puts the app in a private PID
   # namespace, so OxideZap is PID 2, and ksni's instance counter starts at 1.
   # The name is therefore stable across launches.
