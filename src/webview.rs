@@ -4698,7 +4698,14 @@ fn try_paste_clipboard(
     event: &gtk::gdk::EventKey,
     paste: &Rc<RefCell<PasteQueue>>,
 ) -> bool {
-    let is_paste = event.state().contains(gtk::gdk::ModifierType::CONTROL_MASK)
+    let modifiers = event.state();
+    let extra_modifiers = gtk::gdk::ModifierType::SHIFT_MASK
+        | gtk::gdk::ModifierType::MOD1_MASK
+        | gtk::gdk::ModifierType::SUPER_MASK
+        | gtk::gdk::ModifierType::META_MASK
+        | gtk::gdk::ModifierType::HYPER_MASK;
+    let is_paste = modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+        && !modifiers.intersects(extra_modifiers)
         && (event.keyval() == gtk::gdk::keys::constants::v
             || event.keyval() == gtk::gdk::keys::constants::V);
     if !is_paste {

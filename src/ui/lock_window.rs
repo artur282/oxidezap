@@ -13,6 +13,8 @@ pub struct LockWindow {
     model: Entity<AppModel>,
     password_field: Entity<TextField>,
     error: Option<String>,
+    verifying: bool,
+    focus_pending: bool,
     focus_handle: FocusHandle,
     appearance_subscription: Option<Subscription>,
 }
@@ -32,6 +34,8 @@ impl LockWindow {
             model,
             password_field,
             error: None,
+            verifying: false,
+            focus_pending: false,
             focus_handle: cx.focus_handle(),
             appearance_subscription: None,
         }
@@ -41,25 +45,48 @@ impl LockWindow {
         self.password_field.read(cx).focus_handle(cx)
     }
 
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn submit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.verifying {
+            return;
+        }
         let password = self.password_field.read(cx).content().to_string();
         if password.is_empty() {
             self.error = Some(t!("Enter your password.").to_string());
             cx.notify();
             return;
         }
-        let unlocked = self
-            .model
-            .update(cx, |model, cx| model.try_unlock(&password, cx));
-        if unlocked {
-            self.error = None;
-        } else {
+        let Some(hash) = self.model.read(cx).settings.lock.hash.clone() else {
             self.error = Some(t!("Incorrect password.").to_string());
             self.password_field.update(cx, |field, cx| field.clear(cx));
-            let focus = self.password_field.read(cx).focus_handle(cx);
-            window.focus(&focus, cx);
+            self.focus_pending = true;
             cx.notify();
+            return;
+        };
+        self.verifying = true;
+        self.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let verified = cx
+                .background_executor()
+                .spawn(async move { crate::lock::verify_password(&hash, &password) })
+                .await;
+            let _ = this.update(cx, |view, cx| view.finish_verification(verified, cx));
+        })
+        .detach();
+    }
+
+    fn finish_verification(&mut self, verified: bool, cx: &mut Context<Self>) {
+        self.verifying = false;
+        if verified {
+            self.error = None;
+            self.model
+                .update(cx, |model, cx| model.unlock_after_verification(cx));
+            return;
         }
+        self.error = Some(t!("Incorrect password.").to_string());
+        self.password_field.update(cx, |field, cx| field.clear(cx));
+        self.focus_pending = true;
+        cx.notify();
     }
 
     fn quit(&mut self, cx: &mut Context<Self>) {
@@ -86,6 +113,11 @@ impl Render for LockWindow {
         if self.appearance_subscription.is_none() {
             self.appearance_subscription =
                 Some(cx.observe_window_appearance(window, |_this, _window, cx| cx.notify()));
+        }
+        if self.focus_pending {
+            self.focus_pending = false;
+            let focus = self.password_field.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
         }
 
         let theme = self.model.read(cx).theme(window);

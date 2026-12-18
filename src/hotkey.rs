@@ -1,7 +1,9 @@
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use tracing::{debug, info, warn};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
@@ -82,34 +84,46 @@ impl Grab {
 
 pub struct HotkeyHandle {
     tx: Sender<Command>,
+    wake: UnixStream,
     _thread: JoinHandle<()>,
 }
 
 impl HotkeyHandle {
+    fn wake_thread(&self) {
+        if let Ok(mut wake) = self.wake.try_clone() {
+            let _ = wake.write(&[1]);
+        }
+    }
+
     pub fn set(&self, bindings: HotkeyBindings) {
-        let _ = self.tx.try_send(Command::Set(bindings));
+        let _ = self.tx.send(Command::Set(bindings));
+        self.wake_thread();
     }
 
     pub fn stop(&self) {
-        let _ = self.tx.try_send(Command::Stop);
+        let _ = self.tx.send(Command::Stop);
+        self.wake_thread();
     }
 }
 
 pub fn start(shortcut: Shortcut, actions: Sender<HotkeyAction>) -> HotkeyHandle {
-    let (tx, rx) = bounded(4);
+    let (tx, rx) = unbounded();
+    let (wake_reader, wake_writer) = UnixStream::pair().expect("could not create a wake pipe");
+    let _ = wake_reader.set_nonblocking(true);
     let thread = thread::Builder::new()
         .name("oxidezap-hotkey".into())
-        .spawn(move || run(rx, actions))
+        .spawn(move || run(rx, actions, wake_reader))
         .expect("could not start the global shortcut thread");
     let handle = HotkeyHandle {
         tx,
+        wake: wake_writer,
         _thread: thread,
     };
     handle.set(HotkeyBindings::new(shortcut, None, None));
     handle
 }
 
-fn run(rx: Receiver<Command>, actions: Sender<HotkeyAction>) {
+fn run(rx: Receiver<Command>, actions: Sender<HotkeyAction>, mut wake: UnixStream) {
     let (conn, screen_num) = match x11rb::connect(None) {
         Ok(connection) => connection,
         Err(error) => {
@@ -122,6 +136,8 @@ fn run(rx: Receiver<Command>, actions: Sender<HotkeyAction>) {
     let max_keycode = conn.setup().max_keycode;
     let mut grabs: Vec<Grab> = Vec::new();
     let mut current = HotkeyBindings::new(Shortcut::default(), None, None);
+    let x_fd = conn.stream().as_raw_fd();
+    let wake_fd = wake.as_raw_fd();
 
     loop {
         while let Ok(command) = rx.try_recv() {
@@ -138,6 +154,43 @@ fn run(rx: Receiver<Command>, actions: Sender<HotkeyAction>) {
             }
         }
 
+        // Wait in poll(2) until X11 delivers an event or set/stop wakes the
+        // pipe, instead of waking every 40 ms for the lifetime of the process.
+        let mut fds = [
+            libc::pollfd {
+                fd: x_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            warn!(%error, "global shortcut event loop stopped");
+            return;
+        }
+        if fds[1].revents != 0 {
+            let mut drain = [0u8; 64];
+            loop {
+                match wake.read(&mut drain) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+        }
+        if fds[0].revents == 0 {
+            continue;
+        }
         loop {
             match conn.poll_for_event() {
                 Ok(Some(Event::KeyPress(event))) => {
@@ -160,8 +213,6 @@ fn run(rx: Receiver<Command>, actions: Sender<HotkeyAction>) {
                 }
             }
         }
-
-        thread::sleep(Duration::from_millis(40));
     }
 }
 

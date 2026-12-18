@@ -316,6 +316,7 @@ fn should_begin_lock(currently_locked: bool, trigger: LockTrigger, lock: &LockSe
     !currently_locked && lock_on_trigger(trigger, lock)
 }
 
+#[cfg(test)]
 fn unlock_is_authorized(hash: Option<&str>, password: &str) -> bool {
     hash.is_some_and(|hash| lock::verify_password(hash, password))
 }
@@ -2560,7 +2561,7 @@ impl AppModel {
                 title,
                 unread,
             } => {
-                debug!(%account_id, %title, unread, "webview title changed");
+                debug!(account_id = %account_id, unread, title_len = title.chars().count(), "webview title changed");
                 if self.settings.set_unread(&account_id, unread) {
                     self.save_settings(cx);
                     self.update_account_title(&account_id, cx);
@@ -2572,7 +2573,7 @@ impl AppModel {
                 title,
                 body,
             } => {
-                debug!(%account_id, %title, "webview notification");
+                debug!(account_id = %account_id, title_len = title.chars().count(), "webview notification");
                 if self.settings.message_notifications_enabled(&account_id)
                     && self.should_notify(&title, &body)
                 {
@@ -3866,9 +3867,11 @@ impl AppModel {
         self.lock_for(LockTrigger::Manual, cx);
     }
 
-    pub fn try_unlock(&mut self, password: &str, cx: &mut Context<Self>) -> bool {
-        if !unlock_is_authorized(self.settings.lock.hash.as_deref(), password) {
-            return false;
+    /// Completes an unlock after the password hash was verified off the UI
+    /// thread. The caller must only invoke this for an accepted password.
+    pub fn unlock_after_verification(&mut self, cx: &mut Context<Self>) {
+        if !self.locked {
+            return;
         }
         self.locked = false;
         if let Some(handle) = self.lock_window.take() {
@@ -3876,7 +3879,6 @@ impl AppModel {
         }
         self.restore_after_unlock(cx);
         self.update_tray();
-        true
     }
 
     /// Restores the accounts that were visible before the lock, leaving ones
