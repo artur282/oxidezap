@@ -145,10 +145,11 @@ jobs:
             --components=io.github.artur282.OxideZap,io.github.artur282.OxideZap.desktop \
             "$stage/files"
 
-      - name: Validate YAML
+      - name: Validate YAML and vendored Flatpak sources
         run: |
           python3 - <<'PY'
           import glob
+          import json
           import yaml
 
           paths = glob.glob(".github/workflows/*.yml")
@@ -157,4 +158,9 @@ jobs:
               with open(path, encoding="utf-8") as handle:
                   yaml.safe_load(handle)
               print(f"parsed {path}")
+          with open("packaging/flatpak/cargo-sources.json", encoding="utf-8") as handle:
+              sources = json.load(handle)
+          if not isinstance(sources, list) or not sources:
+              raise SystemExit("cargo-sources.json is empty or not a list")
+          print(f"parsed packaging/flatpak/cargo-sources.json ({len(sources)} sources)")
           PY
