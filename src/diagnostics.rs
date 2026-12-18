@@ -592,12 +592,11 @@ fn cpu_summary_from(contents: &str) -> String {
         if line.starts_with("processor") {
             threads += 1;
         }
-        if model.is_none() {
-            if let Some((key, value)) = line.split_once(':') {
-                if key.trim() == "model name" {
-                    model = Some(value.trim().to_string());
-                }
-            }
+        if model.is_none()
+            && let Some((key, value)) = line.split_once(':')
+            && key.trim() == "model name"
+        {
+            model = Some(value.trim().to_string());
         }
     }
     match model {
@@ -772,6 +771,104 @@ fn uuid_end(bytes: &[u8], start: usize) -> Option<usize> {
         return None;
     }
     Some(end)
+}
+
+/// Installs a panic hook that mirrors the panic to stderr and writes the
+/// latest crash as a bounded, privacy-scrubbed report to `crash_log`.
+///
+/// The hook creates the crash file's parent directory with private permissions
+/// when missing, overwrites any previous report, refuses symlinks, and ignores
+/// I/O failures so a failing log never panics or aborts the process.
+pub fn install_panic_hook(crash_log: PathBuf) {
+    std::panic::set_hook(Box::new(move |info| {
+        let message = panic_payload_message(info.payload());
+        let location = info.location().map(|location| {
+            format!(
+                "{}:{}:{}",
+                location.file(),
+                location.line(),
+                location.column()
+            )
+        });
+
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>");
+        eprintln!(
+            "thread '{name}' panicked at {}:",
+            location.as_deref().unwrap_or("unknown location")
+        );
+        eprintln!("{message}");
+        eprintln!("note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace");
+
+        let report = format_crash_report(
+            env!("CARGO_PKG_VERSION"),
+            &message,
+            location.as_deref(),
+            current_home().as_deref(),
+            SystemTime::now(),
+        );
+        write_crash_report(&crash_log, &report);
+    }));
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "Box<dyn Any>".to_string()
+    }
+}
+
+/// Builds the single bounded crash report. Version, timestamp, panic location
+/// and message are flattened, and the message is scrubbed with the same rules
+/// as the diagnostics log so home paths, URLs, credentials, WhatsApp ids and
+/// account UUIDs never reach the crash file.
+fn format_crash_report(
+    app_version: &str,
+    message: &str,
+    location: Option<&str>,
+    home: Option<&Path>,
+    captured_at: SystemTime,
+) -> String {
+    let version = single_line(app_version);
+    let location = location
+        .map(|location| scrub_message(location, home))
+        .filter(|location| !location.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    let message = scrub_message(message, home);
+    let mut report = String::new();
+    let _ = writeln!(report, "OxideZap crash report");
+    let _ = writeln!(report, "Time: {}", format_timestamp(captured_at));
+    let _ = writeln!(report, "Version: {version}");
+    let _ = writeln!(report, "Location: {location}");
+    let _ = writeln!(report, "Message: {message}");
+    report
+}
+
+/// Writes the crash report with private permissions. Missing parent
+/// directories are created best-effort as `0700`; a symlinked parent or target
+/// is refused, and every error is ignored.
+fn write_crash_report(path: &Path, report: &str) {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        if std::fs::symlink_metadata(parent).is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            return;
+        }
+        if crate::paths::create_private_dir(parent).is_err() {
+            return;
+        }
+        let parent_is_dir =
+            std::fs::symlink_metadata(parent).is_ok_and(|metadata| metadata.file_type().is_dir());
+        if !parent_is_dir {
+            return;
+        }
+    }
+    let _ = crate::paths::write_private_file(path, report.as_bytes());
 }
 
 #[cfg(test)]
@@ -998,5 +1095,100 @@ mod tests {
             report_path(PathBuf::from("/tmp/report.TXT")),
             PathBuf::from("/tmp/report.TXT")
         );
+    }
+
+    #[test]
+    fn crash_report_is_scrubbed_and_keeps_version_and_location() {
+        let home = home();
+        let home_text = home.display().to_string();
+        let report = format_crash_report(
+            "9.9.9",
+            &format!(
+                "boom at {home_text}/.config/oxidezap chat 5491100000000@c.us {ACCOUNT_ID} \
+                 password=hunter2 https://example.com/page?token=url-secret#frag\nsecond\u{0007}line"
+            ),
+            Some("src/main.rs:42:9"),
+            Some(&home),
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        );
+
+        assert!(report.starts_with("OxideZap crash report\n"), "{report}");
+        assert_eq!(report.lines().count(), 5, "{report}");
+        assert!(report.contains("Time: 2023-11-14T22:13:20Z"), "{report}");
+        assert!(report.contains("Version: 9.9.9"), "{report}");
+        assert!(report.contains("Location: src/main.rs:42:9"), "{report}");
+        assert!(report.contains("boom at ~/.config/oxidezap"), "{report}");
+        assert!(report.contains("<whatsapp-id>"), "{report}");
+        assert!(report.contains("<account-id>"), "{report}");
+        assert!(report.contains("<redacted>"), "{report}");
+        assert!(report.contains("second line"), "{report}");
+        assert!(!report.contains(&home_text), "{report}");
+        assert!(!report.contains("5491100000000@c.us"), "{report}");
+        assert!(!report.contains(ACCOUNT_ID), "{report}");
+        assert!(!report.contains("hunter2"), "{report}");
+        assert!(!report.contains("url-secret"), "{report}");
+        assert!(!report.contains('\u{0007}'), "{report}");
+    }
+
+    #[test]
+    fn crash_report_bounds_long_messages_and_handles_missing_location() {
+        let long = "abcdefghij".repeat(2000);
+        let report = format_crash_report(
+            "9.9.9",
+            &long,
+            None,
+            Some(&home()),
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        );
+
+        assert_eq!(report.lines().count(), 5, "{report}");
+        assert!(report.contains("Location: unknown"), "{report}");
+        let message_line = report.lines().last().unwrap();
+        assert!(message_line.starts_with("Message: "), "{report}");
+        assert!(message_line.ends_with('…'), "{report}");
+        let message_chars = message_line
+            .strip_prefix("Message: ")
+            .unwrap()
+            .chars()
+            .count();
+        assert_eq!(message_chars, MAX_ERROR_MESSAGE_CHARS + 1, "{report}");
+        assert!(report.len() < 1000, "report is {} bytes", report.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn crash_report_file_is_private_and_never_follows_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let crash = root.path().join("logs/crash.log");
+        write_crash_report(&crash, "first report");
+
+        let mode = std::fs::metadata(&crash).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let dir_mode = std::fs::metadata(crash.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(std::fs::read_to_string(&crash).unwrap(), "first report");
+
+        write_crash_report(&crash, "second report");
+        assert_eq!(std::fs::read_to_string(&crash).unwrap(), "second report");
+
+        let victim = root.path().join("victim.txt");
+        std::fs::write(&victim, "secret").unwrap();
+        let file_link = root.path().join("crash-link.log");
+        std::os::unix::fs::symlink(&victim, &file_link).unwrap();
+        write_crash_report(&file_link, "overwrite");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "secret");
+
+        let victim_dir = root.path().join("victim-dir");
+        std::fs::create_dir(&victim_dir).unwrap();
+        let dir_link = root.path().join("logs-link");
+        std::os::unix::fs::symlink(&victim_dir, &dir_link).unwrap();
+        write_crash_report(&dir_link.join("crash.log"), "overwrite");
+        assert!(!victim_dir.join("crash.log").exists());
     }
 }

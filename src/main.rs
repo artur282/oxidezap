@@ -132,11 +132,12 @@ impl Cli {
                 }
                 "--dnd" => {
                     let mut mode = DndMode::On;
-                    if let Some(value) = args.get(index + 1) {
-                        if !value.starts_with('-') && !is_url(value) {
-                            mode = parse_dnd(value)?;
-                            index += 1;
-                        }
+                    if let Some(value) = args.get(index + 1)
+                        && !value.starts_with('-')
+                        && !is_url(value)
+                    {
+                        mode = parse_dnd(value)?;
+                        index += 1;
                     }
                     cli.set_action(Action::Dnd(mode))?;
                 }
@@ -396,6 +397,7 @@ fn main() -> Result<()> {
     }
 
     paths.ensure()?;
+    diagnostics::install_panic_hook(paths.logs_dir().join("crash.log"));
     init_tracing((!smoke).then(|| paths.log_file()));
     paths.write_runtime_assets()?;
 
@@ -682,11 +684,11 @@ impl Write for LogWriter {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.written.saturating_add(bytes.len() as u64) > MAX_LOG_BYTES {
-            if let Ok(file) = open_log_file(&state.path, MAX_LOG_BYTES) {
-                state.file = file;
-                state.written = 0;
-            }
+        if state.written.saturating_add(bytes.len() as u64) > MAX_LOG_BYTES
+            && let Ok(file) = open_log_file(&state.path, MAX_LOG_BYTES)
+        {
+            state.file = file;
+            state.written = 0;
         }
         let written = state.file.write(bytes)?;
         state.written = state.written.saturating_add(written as u64);
@@ -714,13 +716,13 @@ fn open_log_file(path: &Path, max_bytes: u64) -> io::Result<File> {
     if let Some(parent) = path.parent() {
         crate::paths::create_private_dir(parent).map_err(io::Error::other)?;
     }
-    if max_bytes > 0 {
-        if let Ok(metadata) = fs::symlink_metadata(path) {
-            if metadata.is_file() && metadata.len() >= max_bytes {
-                let rotated = path.with_extension("log.1");
-                let _ = fs::rename(path, rotated);
-            }
-        }
+    if max_bytes > 0
+        && let Ok(metadata) = fs::symlink_metadata(path)
+        && metadata.is_file()
+        && metadata.len() >= max_bytes
+    {
+        let rotated = path.with_extension("log.1");
+        let _ = fs::rename(path, rotated);
     }
     let mut options = OpenOptions::new();
     options.create(true).append(true);
