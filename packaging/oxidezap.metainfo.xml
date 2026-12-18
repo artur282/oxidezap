@@ -30,6 +30,16 @@
     <binary>oxidezap</binary>
   </provides>
   <releases>
+    <release version="0.1.12" date="2026-12-18">
+      <description>
+        <p>The WebRTC launcher now resolves and bind-mounts the platform default
+        and configured download folders writable inside bubblewrap, fixing
+        downloads that failed with a read-only filesystem error. The new
+        query-only --print-download-dirs action exposes the same resolution, and
+        Settings explains when a changed custom folder requires relaunching so
+        the sandbox can mount it.</p>
+      </description>
+    </release>
     <release version="0.1.11" date="2026-12-17">
       <description>
         <p>Security and privacy hardening across the WebKit integration: sound
