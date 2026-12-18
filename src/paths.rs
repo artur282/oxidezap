@@ -238,14 +238,30 @@ impl Paths {
             .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
             .unwrap_or_else(|| home.join("Downloads"));
 
+        let uid = unsafe { libc::getuid() };
         let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
-            .filter(|dir| dir.is_dir())
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-
-        let uid = unsafe { libc::getuid() };
-        let socket_file = runtime_dir.join(format!("{APP_ID}-{uid}.sock"));
-        let lock_file = runtime_dir.join(format!("{APP_ID}-{uid}.lock"));
+            .filter(|dir| {
+                fs::symlink_metadata(dir).is_ok_and(|metadata| {
+                    metadata.file_type().is_dir()
+                        && metadata.uid() == uid
+                        && metadata.permissions().mode() & 0o077 == 0
+                })
+            });
+        let (socket_file, lock_file) = match runtime_dir {
+            Some(runtime_dir) => (
+                runtime_dir.join(format!("{APP_ID}-{uid}.sock")),
+                runtime_dir.join(format!("{APP_ID}-{uid}.lock")),
+            ),
+            None => {
+                let runtime_dir = private_user_temp_dir(APP_ID)
+                    .context("could not prepare a private runtime directory")?;
+                (
+                    runtime_dir.join("instance.sock"),
+                    runtime_dir.join("instance.lock"),
+                )
+            }
+        };
 
         let config_dir = project.config_dir().to_path_buf();
         let data_dir = project.data_dir().to_path_buf();

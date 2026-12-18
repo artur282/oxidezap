@@ -1,8 +1,8 @@
 use std::cmp::Ordering;
 use std::fmt;
 use std::fs;
-use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
+use uuid::Uuid;
 
 /// The checker contacts GitHub at most once per day.
 pub const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
@@ -117,7 +118,9 @@ pub struct InstallEnvironment {
 impl InstallEnvironment {
     pub fn detect() -> Self {
         Self {
-            appimage: std::env::var_os("APPIMAGE").map(PathBuf::from),
+            appimage: std::env::var_os("APPIMAGE")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
             flatpak: std::env::var_os("FLATPAK_ID").is_some(),
             executable: std::env::current_exe().ok(),
             architecture: std::env::consts::ARCH.to_string(),
@@ -804,17 +807,13 @@ fn run_install(plan: &InstallPlan, work: &Path) -> Result<(), InstallFailure> {
         return Err(InstallFailure::Checksum);
     }
     match &plan.target {
-        UpdateTarget::AppImage { path } => {
-            let bytes = fs::read(&asset_path).map_err(|_| InstallFailure::Download)?;
-            write_executable(path, &bytes)
-        }
+        UpdateTarget::AppImage { path } => copy_file_to_executable(path, &asset_path),
         UpdateTarget::Binary { path } => {
             let stem = plan
                 .asset_name
                 .strip_suffix(TARBALL_ASSET_SUFFIX)
                 .ok_or(InstallFailure::NoAsset)?;
-            let bytes = extract_binary(&asset_path, stem)?;
-            write_executable(path, &bytes)
+            extract_binary_to_executable(&asset_path, stem, path)
         }
     }
 }
@@ -869,37 +868,121 @@ fn file_sha256(path: &Path) -> Option<String> {
     )
 }
 
-/// Extracts the binary to stdout with the exact member name, so no archive path
-/// is ever created on disk. The bytes must be an ELF executable.
-fn extract_binary(archive: &Path, stem: &str) -> Result<Vec<u8>, InstallFailure> {
+/// Copies a bounded stream into an arbitrary writer. Returns InvalidData as
+/// soon as the limit is crossed so callers can abort the producer.
+fn copy_bounded(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    limit: u64,
+) -> std::io::Result<u64> {
+    let mut total = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "download exceeds the size limit",
+            ));
+        }
+        writer.write_all(&buffer[..read])?;
+    }
+    Ok(total)
+}
+
+/// Creates a fresh exclusive temporary executable beside destination, runs
+/// write into it, fsyncs, and atomically renames it over the target. A
+/// pre-existing symlink or partial file is never followed or overwritten.
+fn with_temp_executable(
+    destination: &Path,
+    write: impl FnOnce(&mut fs::File) -> Result<(), InstallFailure>,
+) -> Result<(), InstallFailure> {
+    let directory = destination.parent().ok_or(InstallFailure::Install)?;
+    let temporary = directory.join(format!(".oxidezap-update-{}", Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o755);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let mut file = options
+        .open(&temporary)
+        .map_err(|_| InstallFailure::Install)?;
+    let result = write(&mut file)
+        .and_then(|()| {
+            file.set_permissions(fs::Permissions::from_mode(0o755))
+                .map_err(|_| InstallFailure::Install)?;
+            file.sync_all().map_err(|_| InstallFailure::Install)
+        })
+        .and_then(|()| {
+            drop(file);
+            fs::rename(&temporary, destination).map_err(|_| InstallFailure::Install)
+        });
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[cfg(test)]
+fn write_executable(destination: &Path, bytes: &[u8]) -> Result<(), InstallFailure> {
+    with_temp_executable(destination, |file| {
+        file.write_all(bytes).map_err(|_| InstallFailure::Install)
+    })
+}
+
+fn copy_file_to_executable(destination: &Path, source: &Path) -> Result<(), InstallFailure> {
+    let mut input = fs::File::open(source).map_err(|_| InstallFailure::Download)?;
+    with_temp_executable(destination, |output| {
+        copy_bounded(&mut input, output, MAX_ASSET_BYTES)
+            .map(|_| ())
+            .map_err(|_| InstallFailure::Download)
+    })
+}
+
+/// Streams the exact named tarball member straight into the replacement
+/// executable, so the archive or binary is never held in memory. The stream
+/// must start with the ELF magic and stay under the asset size limit.
+fn extract_binary_to_executable(
+    archive: &Path,
+    stem: &str,
+    destination: &Path,
+) -> Result<(), InstallFailure> {
     let member = format!("{stem}/oxidezap");
-    let output = Command::new("tar")
+    let mut child = Command::new("tar")
         .arg("-xzOf")
         .arg(archive)
         .arg(&member)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .map_err(|_| InstallFailure::Extract)?;
-    if !output.status.success() {
-        return Err(InstallFailure::Extract);
-    }
-    let bytes = output.stdout;
-    if bytes.len() < 4 || !bytes.starts_with(&[0x7f, b'E', b'L', b'F']) {
-        return Err(InstallFailure::Extract);
-    }
-    Ok(bytes)
-}
-
-fn write_executable(destination: &Path, bytes: &[u8]) -> Result<(), InstallFailure> {
-    let directory = destination.parent().ok_or(InstallFailure::Install)?;
-    let temporary = directory.join(format!(".oxidezap-update-{}", std::process::id()));
-    let result = fs::write(&temporary, bytes)
-        .and_then(|()| fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755)))
-        .and_then(|()| fs::rename(&temporary, destination));
+    let stdout = child.stdout.take().ok_or(InstallFailure::Extract)?;
+    let mut reader = std::io::BufReader::new(stdout);
+    let result = with_temp_executable(destination, |output| {
+        let mut magic = [0u8; 4];
+        reader
+            .read_exact(&mut magic)
+            .map_err(|_| InstallFailure::Extract)?;
+        if magic != [0x7f, b'E', b'L', b'F'] {
+            return Err(InstallFailure::Extract);
+        }
+        output
+            .write_all(&magic)
+            .map_err(|_| InstallFailure::Extract)?;
+        copy_bounded(&mut reader, output, MAX_ASSET_BYTES.saturating_sub(4))
+            .map(|_| ())
+            .map_err(|_| InstallFailure::Extract)
+    });
     if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-        return Err(InstallFailure::Install);
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(|_| InstallFailure::Extract)?;
+    result?;
+    if !status.success() {
+        return Err(InstallFailure::Extract);
     }
     Ok(())
 }
@@ -976,27 +1059,58 @@ fn curl_to(url: &str, destination: &Path) -> Option<()> {
     Some(())
 }
 
+/// Arguments for the wget fallback. Only HTTPS URLs are accepted and the body
+/// is streamed through stdout so Rust can enforce the size cap; the explicit
+/// redirect/timeout/HTTPS flags mirror the curl invocation as closely as GNU
+/// wget allows.
+fn wget_download_args(url: &str) -> Option<Vec<String>> {
+    if !url.starts_with("https://") {
+        return None;
+    }
+    Some(vec![
+        "--quiet".to_string(),
+        "--output-document=-".to_string(),
+        "--timeout=10".to_string(),
+        "--tries=1".to_string(),
+        "--max-redirect=5".to_string(),
+        "--https-only".to_string(),
+        "--user-agent".to_string(),
+        USER_AGENT.to_string(),
+        url.to_string(),
+    ])
+}
+
 fn wget_to(url: &str, destination: &Path) -> Option<()> {
-    let output = Command::new("wget")
-        .args([
-            "--quiet",
-            "--output-document",
-            "--timeout=30",
-            "--tries=2",
-            "--user-agent",
-            USER_AGENT,
-        ])
-        .arg(destination)
-        .arg(url)
+    let args = wget_download_args(url)?;
+    let mut child = Command::new("wget")
+        .args(&args)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    if !output.status.success() {
-        debug!(
-            status = ?output.status.code(),
-            "the update download failed"
-        );
+    let mut stdout = child.stdout.take()?;
+    let copied = (|| -> Option<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(destination)
+            .ok()?;
+        let total = copy_bounded(&mut stdout, &mut file, MAX_ASSET_BYTES).ok()?;
+        (total > 0).then_some(())
+    })();
+    if copied.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_file(destination);
+        return None;
+    }
+    let status = child.wait().ok()?;
+    if !status.success() {
+        debug!(status = ?status.code(), "the update download failed");
+        let _ = fs::remove_file(destination);
         return None;
     }
     Some(())
@@ -1485,10 +1599,51 @@ mod tests {
             .unwrap();
         assert!(status.success());
 
-        assert_eq!(extract_binary(&archive, stem).unwrap(), payload);
+        let destination = dir.path().join("target-oxidezap");
+        std::fs::write(&destination, b"old").unwrap();
+        extract_binary_to_executable(&archive, stem, &destination).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), payload);
+        let mode = std::fs::metadata(&destination)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755);
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(
+            entries
+                .iter()
+                .all(|name| !name.to_string_lossy().starts_with(".oxidezap-update-")),
+            "no temporary executable is left behind"
+        );
+
         assert_eq!(
-            extract_binary(&archive, "oxidezap-v0.2.1-x86_64-linux").unwrap_err(),
+            extract_binary_to_executable(&archive, "oxidezap-v0.2.1-x86_64-linux", &destination)
+                .unwrap_err(),
             InstallFailure::Extract
         );
+        assert_eq!(std::fs::read(&destination).unwrap(), payload);
+    }
+
+    #[test]
+    fn wget_fallback_is_https_only_and_streaming_is_bounded() {
+        let args = wget_download_args("https://github.com/artur282/oxidezap/releases/a").unwrap();
+        assert!(args.iter().any(|arg| arg == "--https-only"));
+        assert!(args.iter().any(|arg| arg == "--max-redirect=5"));
+        assert!(wget_download_args("http://example.com/file").is_none());
+        assert!(wget_download_args("file:///etc/passwd").is_none());
+
+        let mut input: &[u8] = b"0123456789";
+        let mut output = Vec::new();
+        assert_eq!(copy_bounded(&mut input, &mut output, 10).unwrap(), 10);
+        assert_eq!(output, b"0123456789");
+
+        let mut input: &[u8] = b"0123456789";
+        let mut output = Vec::new();
+        assert!(copy_bounded(&mut input, &mut output, 9).is_err());
+        assert!(output.len() <= 9);
     }
 }

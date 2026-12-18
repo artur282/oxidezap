@@ -3,13 +3,13 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use crossbeam_channel::{Sender, bounded};
 use tracing::{debug, warn};
 
@@ -330,8 +330,16 @@ pub fn acquire_lock(path: &Path) -> Result<Option<InstanceLock>> {
         .read(true)
         .write(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
         .with_context(|| format!("could not open the instance lock {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("could not inspect the instance lock {}", path.display()))?;
+    if !metadata.is_file() || metadata.uid() != unsafe { libc::getuid() } {
+        bail!("refusing an unsafe instance lock {}", path.display());
+    }
+    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if result == 0 {
         return Ok(Some(InstanceLock { _file: file }));
@@ -702,6 +710,19 @@ mod tests {
         assert!(DndMode::OneHour.is_enabled());
         assert!(DndMode::Tomorrow.is_enabled());
         assert_eq!(DndMode::parse("1H"), Some(DndMode::OneHour));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_refuses_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        fs::write(&victim, b"keep").unwrap();
+        let link = dir.path().join("instance.lock");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        assert!(acquire_lock(&link).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
     }
 
     #[test]

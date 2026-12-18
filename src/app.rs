@@ -330,6 +330,23 @@ fn autostart_should_apply(applied: Option<bool>, desired: bool) -> bool {
     applied != Some(desired)
 }
 
+/// Builds the GTK download layout from live settings. Used at startup and by
+/// every settings change so a new folder or folder layout takes effect without
+/// restarting the application.
+fn download_layout_for(settings: &Settings, base_dir: PathBuf) -> DownloadLayout {
+    DownloadLayout::new(base_dir)
+        .with_options(
+            settings.downloads_account_folders,
+            settings.downloads_date_folders,
+        )
+        .with_accounts(
+            settings
+                .accounts
+                .iter()
+                .map(|account| (account.id.clone(), account.name.clone())),
+        )
+}
+
 /// Accounts visible right before a privacy action: present in the window map
 /// and not already hidden in the tray.
 fn visible_account_ids(account_ids: &HashSet<String>, hidden: &HashSet<String>) -> HashSet<String> {
@@ -3231,17 +3248,7 @@ impl AppModel {
     }
 
     fn download_layout(&self) -> DownloadLayout {
-        DownloadLayout::new(self.downloads_base_dir())
-            .with_options(
-                self.settings.downloads_account_folders,
-                self.settings.downloads_date_folders,
-            )
-            .with_accounts(
-                self.settings
-                    .accounts
-                    .iter()
-                    .map(|account| (account.id.clone(), account.name.clone())),
-            )
+        download_layout_for(&self.settings, self.downloads_base_dir())
     }
 
     fn sync_download_layout(&self) {
@@ -4710,6 +4717,7 @@ impl AppModel {
         self.gtk
             .set_accessibility(self.settings.accessibility.reduce_motion);
         self.gtk.set_media_actions(self.settings.media_actions);
+        self.sync_download_layout();
         self.apply_performance(cx);
         // Turning low-memory mode off must not strand accounts in the
         // suspended placeholder. Re-enabling it never suspends immediately:
@@ -6398,6 +6406,27 @@ mod tests {
         assert!(error.contains("ambiguous"), "{error}");
         assert!(error.contains("Work (a)"), "{error}");
         assert!(error.contains("work (b)"), "{error}");
+    }
+
+    #[test]
+    fn download_layout_tracks_live_settings_and_account_names() {
+        let mut settings = Settings {
+            accounts: vec![Account::with_id("a", "Old name")],
+            downloads_account_folders: true,
+            ..Settings::default()
+        };
+        let base = PathBuf::from("/tmp/base");
+        let first = download_layout_for(&settings, base.clone());
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_794_441_600);
+        assert_eq!(first.destination_dir("a", at), base.join("Old name"));
+
+        settings.accounts[0].name = "New name".to_string();
+        settings.downloads_date_folders = true;
+        let second = download_layout_for(&settings, base.clone());
+        assert_eq!(
+            second.destination_dir("a", at),
+            base.join("New name").join("2026-11")
+        );
     }
 
     #[test]
