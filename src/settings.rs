@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
@@ -133,22 +133,107 @@ pub fn validate_custom_css(css: &str) -> Result<(), String> {
 
     // Comments are not part of the cascade. Without removing them, a comment
     // that merely documents `@import` would be rejected as if it were active.
-    let code = strip_css_comments(css).to_ascii_lowercase();
+    // CSS escapes are decoded first so `@\69 mport` or `u\72 l(...)` cannot
+    // hide keywords from the checks below.
+    let code = strip_css_comments(&decode_css_escapes(css)).to_ascii_lowercase();
     if code.contains("@import") {
         return Err(
             t!("The CSS must not use @import. Paste the rules directly instead.").to_string(),
         );
     }
-    if code.contains("javascript:") {
+    if code.contains("javascript:") || code.contains("vbscript:") {
         return Err(t!("The CSS must not contain javascript: URLs.").to_string());
     }
-    if css_uses_remote_url(&code) {
+    if code.contains("http://")
+        || code.contains("https://")
+        || css_uses_remote_url(&code)
+        || css_uses_protocol_relative_string(&code)
+    {
         return Err(t!(
             "The CSS must not load remote resources. Use data: URIs or local rules instead."
         )
         .to_string());
     }
     Ok(())
+}
+
+/// Decodes CSS backslash escapes so later checks see the same identifiers and
+/// strings the CSS tokenizer will. Hex escapes consume up to six digits and an
+/// optional trailing whitespace; a backslash before any other character quotes
+/// that character, and a backslash-newline is a line continuation.
+fn decode_css_escapes(css: &str) -> String {
+    let mut output = String::with_capacity(css.len());
+    let mut chars = css.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            output.push(ch);
+            continue;
+        }
+        match chars.peek().copied() {
+            None => output.push('\\'),
+            Some('\n') => {
+                chars.next();
+            }
+            Some('\r') => {
+                chars.next();
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+            }
+            Some(next) if next.is_ascii_hexdigit() => {
+                let mut value = 0u32;
+                let mut digits = 0;
+                while digits < 6 {
+                    let Some(digit) = chars.peek().and_then(|next| next.to_digit(16)) else {
+                        break;
+                    };
+                    chars.next();
+                    value = value * 16 + digit;
+                    digits += 1;
+                }
+                if matches!(chars.peek(), Some(' ' | '\t' | '\n' | '\r')) {
+                    chars.next();
+                }
+                if let Some(decoded) = char::from_u32(value) {
+                    output.push(decoded);
+                } else {
+                    output.push('\u{FFFD}');
+                }
+            }
+            Some(next) => {
+                chars.next();
+                output.push(next);
+            }
+        }
+    }
+    output
+}
+
+/// Detects protocol-relative URLs hidden inside quoted CSS strings, such as
+/// `image-set("//example.com/a.png" 1x)` or `src: "//example.com/f.woff2"`.
+fn css_uses_protocol_relative_string(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let quote = bytes[index];
+        if quote != b'"' && quote != b'\'' {
+            index += 1;
+            continue;
+        }
+        let start = index + 1;
+        let mut end = start;
+        while end < bytes.len() && bytes[end] != quote {
+            end += 1;
+        }
+        if end >= bytes.len() {
+            return false;
+        }
+        if code[start..end].trim_start().starts_with("//") {
+            return true;
+        }
+        index = end + 1;
+    }
+    false
 }
 
 /// Removes `/* ... */` comments before scanning for resource-loading rules.
@@ -2693,14 +2778,18 @@ impl Settings {
     pub fn normalize(&mut self) {
         self.version = SETTINGS_VERSION;
         self.zoom = clamp_zoom(self.zoom);
-        if self.shortcut.trim().is_empty() {
+        self.shortcut = self.shortcut.trim().to_string();
+        self.boss_key = self.boss_key.trim().to_string();
+        if self.shortcut.is_empty() || crate::shortcut::Shortcut::parse(&self.shortcut).is_err() {
             self.shortcut = DEFAULT_SHORTCUT.to_string();
         }
-        if self.boss_key.trim().is_empty() {
+        if self.boss_key.is_empty() || crate::shortcut::Shortcut::parse(&self.boss_key).is_err() {
             self.boss_key = DEFAULT_BOSS_KEY.to_string();
         }
-        if self.boss_key.trim() == self.shortcut.trim() {
-            self.boss_key = if self.shortcut.trim() == DEFAULT_BOSS_KEY {
+        let shortcut = crate::shortcut::Shortcut::parse(&self.shortcut).ok();
+        let boss_key = crate::shortcut::Shortcut::parse(&self.boss_key).ok();
+        if shortcut.is_some() && shortcut == boss_key {
+            self.boss_key = if self.shortcut == DEFAULT_BOSS_KEY {
                 DEFAULT_SHORTCUT.to_string()
             } else {
                 DEFAULT_BOSS_KEY.to_string()
@@ -2727,6 +2816,7 @@ impl Settings {
                 .map(|path| path.to_string_lossy().to_string());
         }
         self.ensure_first_account();
+        self.normalize_account_ids();
         for account in &mut self.accounts {
             account.appearance.normalize();
             account.normalize_identity();
@@ -2738,6 +2828,29 @@ impl Settings {
             .is_none_or(|id| self.account(id).is_none())
         {
             self.active_account = self.accounts.first().map(|account| account.id.clone());
+        }
+    }
+
+    /// Settings files and exports are untrusted input: account ids become
+    /// profile directory names and runtime map keys. Unsafe, empty, or
+    /// duplicate ids are replaced with fresh UUIDs instead of ever reaching the
+    /// filesystem.
+    fn normalize_account_ids(&mut self) {
+        let mut seen = HashSet::new();
+        for account in &mut self.accounts {
+            let original = account.id.clone();
+            let safe = crate::settings::storage::is_safe_account_id(&original);
+            if safe && seen.insert(original.clone()) {
+                continue;
+            }
+            let mut replacement = Uuid::new_v4().to_string();
+            while !seen.insert(replacement.clone()) {
+                replacement = Uuid::new_v4().to_string();
+            }
+            account.id = replacement;
+            if !safe && self.active_account.as_deref() == Some(original.as_str()) {
+                self.active_account = Some(account.id.clone());
+            }
         }
     }
 
@@ -5975,5 +6088,80 @@ mod tests {
         );
         let restored = Settings::load(&first).unwrap();
         assert_eq!(restored, settings);
+    }
+
+    #[test]
+    fn normalize_replaces_unsafe_and_duplicate_account_ids() {
+        let mut settings: Settings = serde_json::from_str(
+            r#"{
+              "accounts": [
+                {"id": "../escape", "name": "Unsafe"},
+                {"id": "same", "name": "One"},
+                {"id": "same", "name": "Two"},
+                {"id": "", "name": "Empty"}
+              ],
+              "active_account": "../escape"
+            }"#,
+        )
+        .unwrap();
+        settings.normalize();
+        let ids: Vec<String> = settings
+            .accounts
+            .iter()
+            .map(|account| account.id.clone())
+            .collect();
+        assert_eq!(ids.len(), 4);
+        assert!(
+            ids.iter()
+                .all(|id| crate::settings::storage::is_safe_account_id(id))
+        );
+        let unique: HashSet<_> = ids.iter().cloned().collect();
+        assert_eq!(unique.len(), 4);
+        assert!(ids.contains(&"same".to_string()));
+        assert_eq!(settings.active_account.as_deref(), Some(ids[0].as_str()));
+        assert_eq!(settings.accounts[1].name, "One");
+        assert_eq!(settings.accounts[2].name, "Two");
+    }
+
+    #[test]
+    fn normalize_resets_invalid_or_colliding_shortcuts() {
+        let mut settings = Settings {
+            shortcut: "not a shortcut".to_string(),
+            boss_key: "Ctrl+Unknown".to_string(),
+            ..Settings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.shortcut, DEFAULT_SHORTCUT);
+        assert_eq!(settings.boss_key, DEFAULT_BOSS_KEY);
+
+        let mut duplicate = Settings {
+            shortcut: "Ctrl+Shift+K".to_string(),
+            boss_key: "ctrl+shift+k".to_string(),
+            ..Settings::default()
+        };
+        duplicate.normalize();
+        assert_eq!(duplicate.shortcut, "Ctrl+Shift+K");
+        assert_eq!(duplicate.boss_key, DEFAULT_BOSS_KEY);
+    }
+
+    #[test]
+    fn custom_css_validator_rejects_escapes_and_remote_loads() {
+        for css in [
+            r"@\69 mport url(https://evil.test/a.css);",
+            r"body { background: u\72 l(https://evil.test/a.png); }",
+            r#"body { background-image: image-set("https://evil.test/a.png" 1x); }"#,
+            r#"@font-face { font-family: x; src: "https://evil.test/f.woff2"; }"#,
+            "body { background: url(//evil.test/a.png); }",
+            r"body { background: image-set('//evil.test/a.png' 1x); }",
+            r"body { background: url(data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>); }",
+            r"body { content: 'j\61vascript:alert(1)'; }",
+        ] {
+            assert!(validate_custom_css(css).is_err(), "{css}");
+        }
+        assert!(
+            validate_custom_css("body { background: url(data:image/png;base64,ab//cd); }").is_ok()
+        );
+        assert!(validate_custom_css("body { color: red; }").is_ok());
+        assert!(validate_custom_css("body { /* @import url(https://x) */ color: red; }").is_ok());
     }
 }

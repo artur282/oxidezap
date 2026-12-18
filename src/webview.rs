@@ -3480,6 +3480,11 @@ fn connect_webview_signals(
                 webview.load_uri(&url);
                 true
             }
+            LinkAction::Ignore => {
+                debug!(%uri, "ignored a disallowed navigation scheme");
+                decision.ignore();
+                true
+            }
         }
     });
 
@@ -3645,9 +3650,13 @@ fn is_whatsapp_origin(origin: Option<&str>) -> bool {
     let Some(origin) = origin else {
         return false;
     };
-    let Ok(url) = url::Url::parse(origin.trim()) else {
+    let origin = origin.trim();
+    let Ok(url) = url::Url::parse(origin) else {
         return false;
     };
+    if url.scheme() != "https" {
+        return false;
+    }
     let Some(host) = url.host_str() else {
         return false;
     };
@@ -5369,6 +5378,22 @@ mod tests {
         );
         assert_eq!(
             permission_action(None, PermissionKind::UserMedia, true),
+            PermissionAction::Deny
+        );
+        assert_eq!(
+            permission_action(
+                Some("http://web.whatsapp.com/"),
+                PermissionKind::Notifications,
+                true
+            ),
+            PermissionAction::Deny
+        );
+        assert_eq!(
+            permission_action(
+                Some("http://flows.whatsapp.net/x"),
+                PermissionKind::UserMedia,
+                true
+            ),
             PermissionAction::Deny
         );
     }

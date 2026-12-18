@@ -1062,6 +1062,29 @@ impl ConnectionTracker {
     }
 }
 
+/// Routes a URL coming from the CLI or instance socket. Only WhatsApp web
+/// pages are loaded in the account view; ordinary http/https/mailto/tel URLs
+/// go to the desktop opener; every other scheme is ignored.
+fn classify_cli_url(url: &str) -> links::LinkAction {
+    let url = url.trim();
+    match links::classify(url) {
+        links::LinkAction::WhatsApp(web) => links::LinkAction::WhatsApp(web),
+        links::LinkAction::Allow => {
+            let Ok(parsed) = url::Url::parse(url) else {
+                return links::LinkAction::Ignore;
+            };
+            if parsed.scheme() == "https"
+                && links::is_whatsapp_host(parsed.host_str().unwrap_or_default())
+            {
+                links::LinkAction::Allow
+            } else {
+                links::LinkAction::Ignore
+            }
+        }
+        other => other,
+    }
+}
+
 fn is_whatsapp_web_uri(uri: &str) -> bool {
     url::Url::parse(uri.trim())
         .ok()
@@ -3308,27 +3331,27 @@ impl AppModel {
     }
 
     fn handle_url(&mut self, url: &str, cx: &mut Context<Self>) {
-        if url.starts_with("whatsapp://") {
-            if let Some(web) = links::whatsapp_to_web(url) {
+        let url = url.trim();
+        match classify_cli_url(url) {
+            links::LinkAction::WhatsApp(web) => {
                 if let Some(account_id) = self.settings.active_account_id() {
                     self.open_url_in_account(&account_id, &web, cx);
-                    return;
+                } else {
+                    Self::open_external(cx, &web);
                 }
             }
-            Self::open_external(cx, url);
-            return;
-        }
-
-        if let Ok(parsed) = url::Url::parse(url) {
-            let is_web = matches!(parsed.scheme(), "http" | "https");
-            if is_web && links::is_whatsapp_host(parsed.host_str().unwrap_or_default()) {
+            links::LinkAction::Allow => {
                 if let Some(account_id) = self.settings.active_account_id() {
                     self.open_url_in_account(&account_id, url, cx);
-                    return;
+                } else {
+                    Self::open_external(cx, url);
                 }
             }
+            links::LinkAction::External(external) => Self::open_external(cx, &external),
+            links::LinkAction::Ignore => {
+                debug!(%url, "ignored an unsupported CLI URL");
+            }
         }
-        Self::open_external(cx, url);
     }
 
     pub fn open_account_window(&mut self, account_id: &str, cx: &mut Context<Self>) {
@@ -3397,7 +3420,7 @@ impl AppModel {
                 Self::open_external(cx, &url);
                 WHATSAPP_URL.to_string()
             }
-            None => WHATSAPP_URL.to_string(),
+            Some(links::LinkAction::Ignore) | None => WHATSAPP_URL.to_string(),
         };
         let show = !(self.start_hidden || self.locked);
         self.send_create(&account.id, url, html, show);
@@ -4545,11 +4568,15 @@ impl AppModel {
             self.account_xids.remove(&account_id);
             self.content_focus.remove(&account_id);
             self.crash_recovery.remove(&account_id);
+            self.connection.remove(&account_id);
+            self.active_downloads.remove(&account_id);
             self.hidden_accounts.remove(&account_id);
             self.views.forget(&account_id);
             self.hidden_since.forget(&account_id);
             self.capture_active.remove(&account_id);
             self.scales.remove(&account_id);
+            self.page_ready.remove(&account_id);
+            self.pending_shares.remove(&account_id);
             self.gtk.close(&account_id);
         }
         self.settings = settings;
@@ -6287,6 +6314,39 @@ mod tests {
         assert!(error.contains("ambiguous"), "{error}");
         assert!(error.contains("Work (a)"), "{error}");
         assert!(error.contains("work (b)"), "{error}");
+    }
+
+    #[test]
+    fn cli_urls_only_follow_safe_schemes() {
+        assert_eq!(
+            classify_cli_url("whatsapp://send?phone=123456"),
+            links::LinkAction::WhatsApp("https://web.whatsapp.com/send?phone=123456".to_string())
+        );
+        assert_eq!(
+            classify_cli_url("https://web.whatsapp.com/"),
+            links::LinkAction::Allow
+        );
+        assert_eq!(
+            classify_cli_url("https://example.com/article"),
+            links::LinkAction::External("https://example.com/article".to_string())
+        );
+        assert_eq!(
+            classify_cli_url("http://web.whatsapp.com/"),
+            links::LinkAction::External("http://web.whatsapp.com/".to_string())
+        );
+        assert_eq!(
+            classify_cli_url("mailto:hi@example.com"),
+            links::LinkAction::External("mailto:hi@example.com".to_string())
+        );
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "whatsapp://unknown?x=1",
+            "data:image/png;base64,AAAA",
+            "blob:https://web.whatsapp.com/123",
+        ] {
+            assert_eq!(classify_cli_url(url), links::LinkAction::Ignore, "{url}");
+        }
     }
 
     #[test]

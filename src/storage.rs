@@ -303,11 +303,12 @@ pub fn remove_data(paths: &Paths, account_id: &str) -> Result<u64> {
 /// never be able to escape `accounts/`.
 pub fn is_safe_account_id(account_id: &str) -> bool {
     !account_id.is_empty()
+        && account_id.len() <= 128
         && account_id != "."
         && account_id != ".."
         && !account_id.contains('/')
         && !account_id.contains('\\')
-        && !account_id.contains('\0')
+        && !account_id.chars().any(char::is_control)
 }
 
 /// Resolves an account directory, rejecting ids that could escape the accounts

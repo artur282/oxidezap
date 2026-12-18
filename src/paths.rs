@@ -191,6 +191,25 @@ fn is_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
 }
 
+/// Maps an account id to one safe path component. Settings normalization
+/// already replaces unsafe ids; this is defense in depth so a stray caller can
+/// never escape `accounts/` through a slash, `..`, or an absolute path.
+fn account_path_component(account_id: &str) -> String {
+    if crate::settings::storage::is_safe_account_id(account_id) {
+        return account_id.to_string();
+    }
+    let cleaned: String = account_id
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "unsafe-account".to_string()
+    } else {
+        format!("unsafe-{cleaned}")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Paths {
     pub config_dir: PathBuf,
@@ -328,7 +347,7 @@ impl Paths {
     }
 
     pub fn account_dir(&self, account_id: &str) -> PathBuf {
-        self.accounts_dir.join(account_id)
+        self.accounts_dir.join(account_path_component(account_id))
     }
 
     pub fn account_data_dir(&self, account_id: &str) -> PathBuf {
@@ -591,6 +610,29 @@ mod tests {
             std::os::unix::fs::symlink(&victim, &link).unwrap();
             assert!(private_user_temp_dir_in(link_parent.path(), "oxidezap-test").is_err());
             assert_eq!(mode(&victim), 0o755);
+        }
+    }
+
+    #[test]
+    fn account_paths_stay_inside_the_accounts_root_for_unsafe_ids() {
+        let paths = Paths {
+            config_dir: PathBuf::from("/tmp/config"),
+            data_dir: PathBuf::from("/tmp/data"),
+            cache_dir: PathBuf::from("/tmp/cache"),
+            downloads_dir: PathBuf::from("/tmp/downloads"),
+            settings_file: PathBuf::from("/tmp/config/settings.json"),
+            accounts_dir: PathBuf::from("/tmp/data/accounts"),
+            socket_file: PathBuf::from("/tmp/run/oxidezap.sock"),
+            lock_file: PathBuf::from("/tmp/run/oxidezap.lock"),
+        };
+        for id in ["../victim", "/etc/passwd", "", "a/b", ".."] {
+            let dir = paths.account_dir(id);
+            assert_eq!(dir.parent(), Some(paths.accounts_dir.as_path()), "{id:?}");
+            assert_eq!(
+                paths.account_data_dir(id).parent(),
+                Some(dir.as_path()),
+                "{id:?}"
+            );
         }
     }
 }

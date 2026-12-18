@@ -8,6 +8,39 @@ pub enum LinkAction {
     External(String),
     /// A `whatsapp://` URL that must be translated and loaded in the app.
     WhatsApp(String),
+    /// Cancel the request without loading it or handing it to the desktop.
+    Ignore,
+}
+
+fn safe_data_url(raw: &str) -> bool {
+    let Some((_, rest)) = raw.split_once(':') else {
+        return false;
+    };
+    let header = rest.split(',').next().unwrap_or_default();
+    let mime = header
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    (mime.starts_with("image/")
+        || mime.starts_with("video/")
+        || mime.starts_with("audio/")
+        || mime == "application/pdf")
+        && !mime.contains("svg")
+}
+
+fn whatsapp_blob_url(raw: &str) -> bool {
+    let Some((_, inner)) = raw.split_once(':') else {
+        return false;
+    };
+    let Ok(url) = Url::parse(inner.trim()) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|host| is_whatsapp_host(host) || is_internal_url(inner.trim()))
 }
 
 pub fn classify(raw: &str) -> LinkAction {
@@ -21,7 +54,8 @@ pub fn classify(raw: &str) -> LinkAction {
 
     match url.scheme() {
         "http" | "https" => {
-            if is_whatsapp_host(url.host_str().unwrap_or_default()) {
+            let host = url.host_str().unwrap_or_default();
+            if url.scheme() == "https" && is_whatsapp_host(host) {
                 LinkAction::Allow
             } else {
                 LinkAction::External(raw.to_string())
@@ -30,10 +64,12 @@ pub fn classify(raw: &str) -> LinkAction {
         "mailto" | "tel" => LinkAction::External(raw.to_string()),
         "whatsapp" => match whatsapp_to_web(raw) {
             Some(web) => LinkAction::WhatsApp(web),
-            None => LinkAction::External(raw.to_string()),
+            None => LinkAction::Ignore,
         },
-        "blob" | "data" | "about" => LinkAction::Allow,
-        _ => LinkAction::External(raw.to_string()),
+        "blob" if whatsapp_blob_url(raw) => LinkAction::Allow,
+        "data" if safe_data_url(raw) => LinkAction::Allow,
+        "about" if raw.eq_ignore_ascii_case("about:blank") => LinkAction::Allow,
+        _ => LinkAction::Ignore,
     }
 }
 
@@ -45,6 +81,9 @@ pub fn is_internal_url(raw: &str) -> bool {
     let Ok(url) = Url::parse(raw.trim()) else {
         return false;
     };
+    if url.scheme() != "https" {
+        return false;
+    }
     let Some(host) = url.host_str() else {
         return false;
     };
@@ -90,7 +129,12 @@ pub fn whatsapp_to_web(raw: &str) -> Option<String> {
                 .query_pairs()
                 .find(|(key, _)| key == "code")
                 .map(|(_, value)| value.into_owned())?;
-            Some(format!("https://chat.whatsapp.com/{code}"))
+            if code.is_empty() {
+                return None;
+            }
+            let mut target = Url::parse("https://chat.whatsapp.com/").ok()?;
+            target.path_segments_mut().ok()?.push(&code);
+            Some(target.to_string())
         }
         _ => None,
     }
@@ -130,6 +174,7 @@ pub fn new_window_action(raw: &str) -> NewWindowAction {
         }
         LinkAction::External(url) => NewWindowAction::OpenExternal(url),
         LinkAction::WhatsApp(url) => NewWindowAction::LoadInView(url),
+        LinkAction::Ignore => NewWindowAction::Ignore,
     }
 }
 
@@ -180,6 +225,7 @@ mod tests {
             "https://flows.whatsapp.net/flows/cache_management/"
         ));
         assert!(is_internal_url("https://mmg.whatsapp.net/file"));
+        assert!(!is_internal_url("http://flows.whatsapp.net/"));
         assert!(!is_internal_url("https://web.whatsapp.com/"));
         assert!(!is_internal_url("https://wa.me/5491100000000"));
         assert!(!is_internal_url("https://evilwhatsapp.net/"));
@@ -187,11 +233,63 @@ mod tests {
     }
 
     #[test]
-    fn unknown_schemes_are_external() {
+    fn dangerous_and_unknown_schemes_are_ignored() {
+        for url in [
+            "ftp://example.com/file",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "smb://host/share",
+            "data:text/html,<script>alert(1)</script>",
+            "data:image/svg+xml,<svg/>",
+            "about:srcdoc",
+            "whatsapp://unknown?x=1",
+            "whatsapp://chat?code=",
+        ] {
+            assert_eq!(classify(url), LinkAction::Ignore, "{url}");
+        }
+        assert_eq!(classify("data:image/png;base64,AAAA"), LinkAction::Allow);
+        assert_eq!(classify("about:blank"), LinkAction::Allow);
         assert_eq!(
-            classify("ftp://example.com/file"),
-            LinkAction::External("ftp://example.com/file".to_string())
+            classify("https://web.whatsapp.com.evil.test/"),
+            LinkAction::External("https://web.whatsapp.com.evil.test/".to_string())
         );
+        assert_eq!(
+            classify("http://web.whatsapp.com/"),
+            LinkAction::External("http://web.whatsapp.com/".to_string())
+        );
+        assert_eq!(
+            classify("https://example.com/a"),
+            LinkAction::External("https://example.com/a".to_string())
+        );
+    }
+
+    #[test]
+    fn blob_urls_must_come_from_whatsapp() {
+        assert_eq!(
+            classify("blob:https://web.whatsapp.com/1234"),
+            LinkAction::Allow
+        );
+        assert_eq!(
+            classify("blob:https://example.com/1234"),
+            LinkAction::Ignore
+        );
+        assert_eq!(
+            classify("blob:http://web.whatsapp.com/1234"),
+            LinkAction::Ignore
+        );
+    }
+
+    #[test]
+    fn whatsapp_chat_code_is_percent_encoded() {
+        let LinkAction::WhatsApp(url) = classify("whatsapp://chat?code=abc/def?x=1") else {
+            panic!("expected a translated chat url");
+        };
+        assert!(url.starts_with("https://chat.whatsapp.com/"), "{url}");
+        assert!(!url.contains('?') && !url.contains('#'), "{url}");
+        let parsed = Url::parse(&url).unwrap();
+        assert_eq!(parsed.host_str(), Some("chat.whatsapp.com"));
+        assert_eq!(parsed.query(), None);
+        assert_eq!(parsed.fragment(), None);
     }
 
     #[test]
