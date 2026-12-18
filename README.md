@@ -662,7 +662,7 @@ Run the X11/WebKit integration smoke test on a real X11 display:
 DISPLAY=:0 cargo run -- --smoke-test
 ```
 
-The smoke test prints `SMOKE OK` and exits with status 0 when the GPUI window and the WebKit transient overlay are positioned correctly. It needs a Vulkan-capable display; Xvfb does not provide the DRI3 support GPUI needs for presentation. CI runs formatting, Clippy, unit tests, and a release build on Ubuntu 24.04; the smoke test is a local check.
+The smoke test prints `SMOKE OK` and exits with status 0 when the GPUI window and the embedded WebKit view are positioned correctly. It can also run headless under Xvfb with Mesa's software Vulkan driver (`xvfb-run -a -s "-screen 0 1280x800x24" target/release/oxidezap --smoke-test`); CI does this on every push and pull request after building the `ci-release` binary, alongside formatting, Clippy, unit tests, and the release build on Ubuntu 24.04.
 
 ### Packaging artifacts
 

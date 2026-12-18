@@ -45,6 +45,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config clang cmake ninja-build mold \
+            dbus mesa-vulkan-drivers xvfb \
             libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev \
             libgtk-3-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev \
             libfreetype-dev libvulkan-dev libx11-dev libxcb1-dev \
@@ -62,9 +63,14 @@ jobs:
       - name: Run tests
         run: cargo nextest run
 
-      - name: Build optimized binary (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - name: Build optimized binary
         run: cargo build --profile ci-release
+
+      - name: Run X11/WebKit GUI smoke test under Xvfb
+        run: |
+          set -euo pipefail
+          dbus-run-session -- timeout 90 xvfb-run -a -s "-screen 0 1280x800x24" \
+            target/ci-release/oxidezap --smoke-test
 
   audit:
     name: Audit dependencies
