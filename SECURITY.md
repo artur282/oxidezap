@@ -47,6 +47,30 @@ Out of scope:
   privilege boundary.
 - Social engineering, spam, and denial-of-service against GitHub.
 
+## Release and update integrity
+
+Release artifacts and the release `SHA256SUMS` file are published from GitHub
+Actions. `SHA256SUMS` is signed with a minisign key whose public key is
+embedded in the application; the updater verifies that signature before it
+trusts any checksum. The private key lives only in a protected GitHub Actions
+secret and is never committed. A missing, unsigned, or invalid signature fails
+closed and leaves the installed executable untouched.
+
+## Known dependency advisories
+
+`cargo audit` is part of CI and blocks releases on new vulnerabilities. The
+remaining RustSec warnings are informational and documented here:
+
+- `glib` `VariantStrIter` unsoundness (RUSTSEC-2024-0429, Dependabot alert #1,
+  issue #59): OxideZap never calls `Variant::array_iter_str` or
+  `VariantStrIter` iterators, and no dependency in the resolved tree uses
+  them. The gtk3-rs 0.18 stack pins `glib` 0.18 until a gtk4/webkit6
+  migration; the affected functions are unreachable from this codebase.
+- Unmaintained transitive crates (RustSec informational warnings): `chrono`,
+  `paste`, `proc-macro-error`, `rustybuzz`, `ttf-parser`, `zbus_names`,
+  `zvariant`, and `zvariant_derive`. They are pulled in by GPUI/GTK and
+  tooling; no fixed releases exist yet.
+
 ## Response
 
 This is a personal open-source project maintained on a best-effort basis. We aim

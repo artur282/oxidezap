@@ -59,7 +59,7 @@ That split matters:
 - **Clipboard paste.** Copy a file, photo, video, or a screenshot/image from the clipboard and press `Ctrl+V` in a chat: OxideZap injects it into WhatsApp's attachment flow. Screenshots and image data are encoded as PNG and sent as photos, never as stickers. Files over 64 MB should use the attach button.
 - **Media action menu (experimental).** Right-click a normal image, video, audio, or document attachment that is already visible in a chat to open a small OxideZap menu: **Save to Downloads**, **Open in system viewer**, and, for images, **Copy image**. The menu is injected as a WebKit user script and only inspects the element under the pointer; it never scans chats or observes mutations. View-once, stickers, avatars, and media from non-WhatsApp origins are never offered. Saved files go through the normal download pipeline, so they appear in the Download Center with account, date, and size. Disable the menu in Settings > General. `Esc` closes it and the arrow keys move between its items.
 - **Settings window** with Accounts, Storage, Appearance, Accessibility, Notifications, Network, General, Performance, Security, and About sections.
-- **Release checks and automatic updates.** Settings > About asks the GitHub API for the latest release at most once every 24 hours; the request contains no personal data and a failed check is silent. **Update automatically** is off by default: when it is on, OxideZap downloads the asset that matches this installation, verifies its SHA-256 against the release `SHA256SUMS`, and replaces the executable (or the running AppImage) atomically. The new version starts on the next launch, and About shows **Restart now** in the meantime.
+- **Release checks and automatic updates.** Settings > About asks the GitHub API for the latest release at most once every 24 hours; the request contains no personal data and a failed check is silent. **Update automatically** is off by default: when it is on, OxideZap downloads the asset that matches this installation, verifies the minisign signature of the release `SHA256SUMS` (`SHA256SUMS.minisig`) and then its SHA-256 checksum, and replaces the executable (or the running AppImage) atomically. A missing or invalid signature is discarded like a checksum mismatch. The new version starts on the next launch, and About shows **Restart now** in the meantime.
 - **Accessibility.** Settings -> Accessibility offers high contrast, a 100/115/130% native text scale, and a Reduce motion switch that pauses WhatsApp Web animations without enabling battery saver.
 - **English and Spanish native UI.** The shell detects the desktop locale and can be overridden in Settings -> General -> Interface language. The change applies to open native windows without a restart. WhatsApp Web keeps its own language and is never modified. See [Interface language](#interface-language).
 - **Diagnostics report.** Settings -> About can preview, copy, or save a privacy-scrubbed text report with the OxideZap, GTK, WebKitGTK, distribution, kernel, CPU, RAM, and session details; settings states; runtime counts; redacted paths; and the last warnings and errors from the current session. It never includes chats, account names or ids, cookies, proxy credentials, the app-lock hash, tokens, or full home paths.
@@ -69,7 +69,7 @@ That split matters:
 - **Composer spell checking.** Choose Automatic (desktop locale), Spanish, English, or Disabled, and toggle **Correct while I type**. WebKitGTK checks locally with the system hunspell dictionaries; no text is sent to external services.
 - **Notification toggle** in Settings.
 - **Close to tray**, **launch at login**, **remember bounds**, a **configurable global show/hide shortcut**, and a configurable **boss key** that hides every window immediately and restores them on the next press.
-- **App lock** with an Argon2id password. Lock on launch, on hide, on system suspend, when the desktop screen locks (best effort), or after an idle timeout; lock now from the tray or Settings; reset the password from Settings. While locked, the privacy screen hides every account window and the settings window, and only the lock window remains. Locking never closes WhatsApp Web, so the session and unsent drafts survive.
+- **App lock** with an Argon2id password. Lock on launch, on hide, on system suspend, when the desktop screen locks (best effort), or after an idle timeout; lock now from the tray or Settings; reset the password from Settings. Failed attempts are throttled with exponential backoff after three consecutive failures. While locked, the privacy screen hides every account window and the settings window, and only the lock window remains. Locking never closes WhatsApp Web, so the session and unsent drafts survive.
 - **Settings backup and restore.** Export the configuration to a readable JSON file, import it on another installation with a change summary and confirmation, or reset preferences to their defaults. Exports never contain account sessions, cookies, chat history, or the app-lock password hash; every import and reset writes a dated backup under `~/.config/oxidezap/backups/` first.
 - **WebKit memory protection.** Each web process gets a host-scaled memory pressure limit (one twelfth of RAM, clamped to 512–1536 MB, checked every 5 s) so WebKit releases caches before host memory runs out. If system available memory falls below 12%, OxideZap also releases hidden idle accounts even when low-memory mode is off, while keeping every safety guard. If WebKit still terminates, bounded crash recovery retries with a 1 s, 3 s, and 10 s backoff, then shows a native error state with a manual **Retry now** button instead of reloading forever.
 - **Connection status and automatic reconnect.** Each account titlebar shows a discreet native indicator: **Connected**, **Offline**, **Connecting…**, or **Reconnecting…**. A small injected WebKit user script reports the browser's `online`/`offline` events and whether the QR login screen is showing; native load-failure signals and a 30 s load timeout are the fallback. When the network returns while the page is in an error state, OxideZap reloads it with a bounded 2 s, 5 s, 15 s, 30 s, and 60 s backoff (at most five attempts). It never reloads while a download is active or while the QR/login screen is showing; use the native **Retry now** button in those cases. Optional native notifications report offline and reconnection events and respect Do not disturb and per-account mute.
@@ -86,7 +86,7 @@ That split matters:
 - **Launch at login** through an XDG autostart entry at `~/.config/autostart/oxidezap.desktop`.
 - **Link handling.** External `http(s)`, `mailto:`, and `tel:` links open in the system browser or application. `wa.me`, `chat.whatsapp.com`, and `web.whatsapp.com` links stay inside OxideZap. WhatsApp's internal `whatsapp.net` utility pages (such as the Flows cache manager) stay in the webview and never open a system browser tab. `whatsapp://` URLs are translated to their WhatsApp Web equivalents.
 - **Native Download Center.** WebKit downloads are tracked with live progress, status, account, size, timestamps, and destination in a bounded 500-entry history. Media saved from the media action menu is recorded the same way, so the Download Center doubles as the downloaded-media gallery per account. Cancel an active transfer, retry a failed one when WebKit exposed an HTTP(S) source, open the file or its folder, copy the path, or remove finished rows. Set a custom base folder and optionally organize files into per-account and `YYYY-MM` subfolders. Names are sanitized, collisions get a numbered suffix, and existing files are never overwritten. Open it from the tray or Settings.
-- **CLI control** with `--toggle`, `--hide`, `--lock`, `--quit`, `--account`, `--chat`, `--share`, `--dnd`, `--downloads`, `--status`, `--list-accounts`, and `--print-download-dirs`, plus URL forwarding to a running instance.
+- **CLI control** with `--toggle`, `--hide`, `--lock`, `--quit`, `--account`, `--chat`, `--share`, `--dnd`, `--downloads`, `--status`, `--list-accounts`, and `--print-download-dirs`, plus URL and file forwarding to a running instance.
 
 ### View-once messages
 
@@ -100,7 +100,7 @@ WhatsApp Web deliberately blocks view-once media on desktop and shows a message 
 | WebKitGTK | `webkit2gtk-4.1` **>= 2.46.1** (older versions can hang WhatsApp's QR login) |
 | GTK | GTK 3 |
 | GPU | Vulkan-capable GPU and driver (GPUI uses Vulkan through Blade) |
-| Rust | Stable, 1.85 or newer |
+| Rust | Stable, 1.88 or newer |
 
 The tray requires a StatusNotifier host. Native notifications require a notification daemon. Voice and video calls, as well as voice-note recording, depend on WebKitGTK's WebRTC and portal support; see [Voice and video calls](#voice-and-video-calls) below for the automatic launcher and its requirements.
 
@@ -198,7 +198,7 @@ install -Dm644 packaging/io.github.artur282.OxideZap.desktop \
   ~/.local/share/applications/io.github.artur282.OxideZap.desktop
 ```
 
-The packaged desktop entry uses `Exec=oxidezap %u`, so `~/.local/bin` must be in your `PATH`. The installer rewrites it to an absolute path instead. After a manual install, register the URL handler and refresh the desktop database:
+The packaged desktop entry uses `Exec=oxidezap %U` and registers `whatsapp://` plus `image/*`, `video/*`, and `application/pdf` files for **Open with**, so `~/.local/bin` must be in your `PATH`. The installer rewrites it to an absolute path instead. After a manual install, register the URL handler and refresh the desktop database:
 
 ```bash
 xdg-mime default io.github.artur282.OxideZap.desktop x-scheme-handler/whatsapp
@@ -338,7 +338,7 @@ The palette only exposes actions that already exist elsewhere in OxideZap: show 
 ### Command line
 
 ```text
-Usage: oxidezap [OPTIONS] [URL]
+Usage: oxidezap [OPTIONS] [FILE...] [URL]
 
 Actions:
   (no option)             Show the running instance, or start it
@@ -348,7 +348,7 @@ Actions:
   --quit                  Quit the running instance
   --account <id|name>     Open or focus an account
   --chat <phone|id>       Open a chat in the active account (never sends)
-  --share <path>          Attach a file to the active account (never sends)
+  --share <path>          Attach files to the active account (never sends)
   --dnd [MODE]            Set Do Not Disturb: on, off, 1h, or tomorrow
   --downloads             Open the downloads folder
   --status                Print version, accounts, DND, and window count
@@ -357,12 +357,14 @@ Actions:
 
 Other options:
   --autostart             Start hidden when launched at login
-  --smoke-test            Run the X11/WebKit overlay smoke test and exit
+  --smoke-test            Run the X11/WebKit embedding smoke test and exit
   -h, --help              Print this help
   -V, --version           Print the version
 
 URLs: whatsapp://send?phone=..., https://wa.me/..., https://chat.whatsapp.com/...
 ```
+
+`--share` and positional files accept local paths or `file://` URIs, up to 64 MB in total, and leave them in WhatsApp's attachment preview. Repeat `--share` or pass several files; combine with `--account` to choose the account. Nothing is sent automatically.
 
 Every action is forwarded to the running instance over the local single-instance socket and exits with status 0 on success or non-zero with a clear message when the account, chat, or shared file is invalid. When no instance is running, action commands start OxideZap and apply the action to the new instance. `--status` and `--list-accounts` are the exception: they read the settings file when the app is closed, so scripts can query them without a display.
 
@@ -387,7 +389,7 @@ windows: 1
 
 ### Sharing files, drag and drop, and window modes
 
-`oxidezap --share <path>` validates the path on the calling side, resolves it to an absolute path, and forwards it over the single-instance socket. The running instance resolves the target account (the active account, or `--account <id|name>` when supplied), opens it if needed, and queues the file for WhatsApp's normal attachment preview. If OxideZap is not running, the command starts it and applies the share after the page finishes loading. A file must be a regular, non-empty file and the batch must stay within the 64 MB clipboard-paste limit; directories, missing paths, and oversized files are rejected with a message and nothing is attached. File paths are never written to the log, and no file content is evaluated as JavaScript: the existing static helper receives only base64-encoded bytes and metadata.
+`oxidezap --share <path>` (or positional file paths / `file://` URIs, including several files at once) validates every path on the calling side, resolves them to absolute paths, and forwards them in one request over the single-instance socket. The running instance resolves the target account (the active account, or `--account <id|name>` when supplied), opens it if needed, and queues the files for WhatsApp's normal attachment preview. The desktop entry registers `whatsapp://`, `image/*`, `video/*`, and `application/pdf`, so **Open with OxideZap** from a file manager uses the same path. If OxideZap is not running, the command starts it and applies the share after the page finishes loading. A file must be a regular, non-empty file and the batch must stay within the 64 MB clipboard-paste limit; directories, missing paths, and oversized files are rejected with a message and nothing is attached. File paths are never written to the log, and no file content is evaluated as JavaScript: the existing static helper receives only base64-encoded bytes and metadata.
 
 Drag files from a file manager onto an account window. The GTK/WebKit content area shows a **Drop to attach** overlay while a local file URI is dragged over it; dropping validates the same rules and queues the attachment. Drops on the native titlebar and exposed window margins go through the GPUI drop target and the same queue. In both cases WhatsApp keeps its own composer preview, so the user still has to press send, and unsupported drops are reported with a native notification.
 
@@ -446,7 +448,7 @@ Settings -> About -> **Diagnostics** builds a local report that can be previewed
 
 Generation runs on a background worker, so previewing or saving the report never blocks the interface. The report contains no WhatsApp message content, cookies, session data, tokens, account names or ids, proxy credentials, or app-lock hash.
 
-OxideZap also writes `~/.config/oxidezap/logs/oxidezap.log` with `0600` permissions and rotates it at 4 MiB, keeping the previous file as `oxidezap.log.1`. The log is more detailed than the report and may contain account ids, WhatsApp URLs, and file paths; review it before sharing. It is never attached to the diagnostics report automatically.
+OxideZap also writes `~/.config/oxidezap/logs/oxidezap.log` with `0600` permissions and rotates it at 4 MiB, keeping the previous file as `oxidezap.log.1`. The log is more detailed than the report and may contain account ids, WhatsApp URLs, and file paths; review it before sharing. It is never attached to the diagnostics report automatically. If the process panics, a panic hook writes a bounded, privacy-scrubbed report to `~/.config/oxidezap/logs/crash.log` (`0600`) with the version, panic location, and message, without home paths, account ids, or secrets.
 
 ### Low-memory mode
 
@@ -598,7 +600,9 @@ Storage cleanup uses the same channel protocol. The GPUI side asks the GTK threa
 - The application loads the official `https://web.whatsapp.com` page. Your session, messages, and encryption keys are handled by WhatsApp Web inside WebKitGTK.
 - Account data stays on your machine under `~/.local/share/oxidezap/`. OxideZap does not run a server and does not include telemetry or analytics.
 - **Files and directories are private by default.** Settings are written atomically to a `0600` temporary file and renamed into place; the settings directory, account directories, and WebKit data/cache roots are `0700`. Startup applies `umask(0o077)` before WebKit creates its cookies, local storage, IndexedDB, and caches. Existing installations are migrated without following symlinks, and the app never changes permissions on the download directory.
+- **Release updates are signed.** Every published release includes `SHA256SUMS` signed with the project's minisign key (`SHA256SUMS.minisig`). The automatic updater verifies that signature against a public key embedded in the application before trusting any checksum, so a tampered or unsigned checksum file is discarded and the executable is never replaced. The private signing key is stored as a GitHub Actions secret outside the repository.
 - **Settings exports contain no secrets.** Exported files omit the app-lock password hash and every piece of WebKit session data. They also reset active DND state (timed countdown, indefinite manual mode, and one-period override) while keeping the quiet-hours schedule. Automatic backups do contain the full settings, including the hash, so they are written to a `0700` directory as `0600` files.
+- **Crash reports are local and scrubbed.** A panic hook writes a bounded report with the version, panic location, and scrubbed message to `~/.config/oxidezap/logs/crash.log` (`0600`). It is never uploaded automatically.
 - **The diagnostics report is scrubbed and local.** It summarizes versions, system details, settings states, and recent warnings without chats, account names or ids, cookies, tokens, proxy credentials, the app-lock hash, or full home paths. Nothing is uploaded; the report only reaches the clipboard or a file the user chooses.
 - **WebKit permissions are scoped to WhatsApp.** Only `whatsapp.com`, `wa.me`, `chat.whatsapp.com`, and WhatsApp's `whatsapp.net` utility pages may request permissions. Camera and microphone access always shows a native confirmation dialog; notifications are allowed only when the Settings notification toggle is on; every other permission type and origin is denied.
 - **Media actions do not bypass WhatsApp's protections.** The menu is only reachable from an explicit right-click on media the signed-in page already decrypted and displayed. Every transfer is revalidated in Rust: the URL must be a `blob:` URL whose inner origin is WhatsApp, a media `data:` URL, or a WhatsApp host; view-once transfers are rejected; only images may be copied; and the action is size-capped. OxideZap does not intercept network traffic, decrypt media itself, extract view-once content, or add hidden download controls for restricted content. Saving still depends on WhatsApp exposing the decrypted bytes to the page, and the menu never scans chats in the background. As with any unofficial client, you remain responsible for complying with WhatsApp's terms and with the rights of the people who sent the media; the menu saves only content you can already view and does not grant access to anything else.
@@ -611,7 +615,6 @@ Storage cleanup uses the same channel protocol. The GPUI side asks the GTK threa
 ## Limitations
 
 - **X11 or XWayland only.** Native Wayland is not implemented. On Wayland sessions the application relies on XWayland.
-- **File-manager "Open with OxideZap" depends on the packaged desktop entry.** The application implements the receiver (`--share`, validation, single-instance forwarding, drag and drop), but the packaged desktop entries currently register only the `whatsapp://` scheme. To add **Open with**, the installed desktop entry needs `MimeType=image/*;video/*;application/pdf;` and `Exec=oxidezap --share %F`, followed by `update-desktop-database`; distribution and Flatpak packagers own that registration. Until then, drag and drop and the `--share` CLI provide the same behavior.
 - **Drag and drop is an X11/XWayland feature.** The GTK drop target accepts local `text/uri-list` file URIs. Native Wayland drag sources, remote URLs, and file managers that do not publish URI lists are not handled. A dropped file still uses WhatsApp Web's own attachment input, so the composer preview remains the confirmation step.
 - **Mini mode relies on WhatsApp Web's responsive layout.** The native window becomes narrow enough for WhatsApp's single-pane view, but the sidebar itself is rendered by the page, not hidden by injected CSS or JavaScript. WhatsApp Web can change its breakpoint or refuse the narrow layout; use the normal window if the composer becomes unusable.
 - **Always-on-top uses the window manager's EWMH state.** Desktops that do not honor `_NET_WM_STATE_ABOVE` (or tiling compositors that override stacking) may ignore the pin.
@@ -678,9 +681,9 @@ INSTALL_DEPS_FROM_FLATHUB=1 packaging/flatpak/build-flatpak.sh
 packaging/appimage/build-appimage.sh
 ```
 
-The Flatpak manifest builds with Cargo network access inside the build sandbox, and `Cargo.lock` pins every crate. That keeps the repository small, but a Flathub submission should instead vendor the crates with [`flatpak-cargo-generator`](https://github.com/flatpak/flatpak-builder-tools/tree/master/cargo) and remove the `--share=network` build argument. The AppImage script verifies the appimagetool SHA-256 before using it and sets `SOURCE_DATE_EPOCH` from the last commit when it is not already set.
+The Flatpak manifest builds Cargo offline from the vendored crate sources in `packaging/flatpak/cargo-sources.json`, generated from `Cargo.lock` with [`flatpak-cargo-generator`](https://github.com/flatpak/flatpak-builder-tools/tree/master/cargo); the build sandbox needs no network access. Regenerate the JSON file after dependency changes. The AppImage script verifies the appimagetool SHA-256 before using it and sets `SOURCE_DATE_EPOCH` from the last commit when it is not already set.
 
-CI validates the Flatpak manifest, desktop entries, AppStream metadata, and shell scripts on every push. The release workflow builds the tarball, Flatpak, and AppImage on `v*` tags and publishes all three assets on clean Ubuntu 24.04 runners. A release should still be smoke-tested on a clean desktop before it is announced, because the Flatpak sandbox changes tray, notification, and audio behavior.
+CI validates the Flatpak manifest and its vendored cargo sources JSON, desktop entries, AppStream metadata, and shell scripts on every push. The release workflow builds the x86_64 and aarch64 tarballs, Flatpak, and AppImage on `v*` tags and publishes all four assets on clean Ubuntu runners. A release should still be smoke-tested on a clean desktop before it is announced, because the Flatpak sandbox changes tray, notification, and audio behavior.
 
 ## Roadmap
 
