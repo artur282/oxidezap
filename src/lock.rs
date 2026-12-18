@@ -1,7 +1,63 @@
+use std::time::{Duration, Instant};
+
 use anyhow::Result;
 use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 
 pub const MIN_PASSWORD_LENGTH: usize = 6;
+
+/// Failures 1 and 2 need no wait; the 3rd starts a 2 s lockout that doubles
+/// with every further failure up to MAX_BACKOFF.
+const FREE_FAILURES: u32 = 2;
+const INITIAL_BACKOFF: Duration = Duration::from_secs(2);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Tracks failed unlock attempts for the lock screen. Every method takes the
+/// current time so the backoff schedule is deterministic and testable.
+#[derive(Debug, Default)]
+pub struct AttemptThrottle {
+    failures: u32,
+    locked_until: Option<Instant>,
+}
+
+impl AttemptThrottle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a failed attempt at now and returns the lockout delay applied by
+    /// that failure, or None for the first two failures.
+    pub fn record_failure(&mut self, now: Instant) -> Option<Duration> {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures <= FREE_FAILURES {
+            return None;
+        }
+        let exponent = self.failures - FREE_FAILURES - 1;
+        let multiplier = 1u32.checked_shl(exponent).unwrap_or(u32::MAX);
+        let seconds = INITIAL_BACKOFF
+            .as_secs()
+            .saturating_mul(u64::from(multiplier));
+        let delay = Duration::from_secs(seconds).min(MAX_BACKOFF);
+        self.locked_until = Some(now + delay);
+        Some(delay)
+    }
+
+    /// Returns how long the caller must still wait at now, or None when no
+    /// lockout is active.
+    pub fn remaining(&self, now: Instant) -> Option<Duration> {
+        let until = self.locked_until?;
+        if now < until {
+            Some(until - now)
+        } else {
+            None
+        }
+    }
+
+    /// Clears the failure count and any active lockout after a valid unlock.
+    pub fn record_success(&mut self) {
+        self.failures = 0;
+        self.locked_until = None;
+    }
+}
 
 pub fn hash_password(password: &str) -> Result<String> {
     Argon2::default()
@@ -55,5 +111,71 @@ mod tests {
     fn validates_password_length() {
         assert!(validate_password("12345").is_err());
         assert!(validate_password("123456").is_ok());
+    }
+
+    #[test]
+    fn throttle_allows_two_free_failures_then_backs_off() {
+        let now = Instant::now();
+        let mut throttle = AttemptThrottle::new();
+        assert_eq!(throttle.remaining(now), None);
+        assert_eq!(throttle.record_failure(now), None);
+        assert_eq!(throttle.remaining(now), None);
+        assert_eq!(throttle.record_failure(now), None);
+        assert_eq!(throttle.remaining(now), None);
+        assert_eq!(throttle.record_failure(now), Some(Duration::from_secs(2)));
+        assert_eq!(throttle.record_failure(now), Some(Duration::from_secs(4)));
+        assert_eq!(throttle.record_failure(now), Some(Duration::from_secs(8)));
+        assert_eq!(throttle.record_failure(now), Some(Duration::from_secs(16)));
+        assert_eq!(throttle.record_failure(now), Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn throttle_caps_backoff_at_thirty_seconds() {
+        let now = Instant::now();
+        let mut throttle = AttemptThrottle::new();
+        for _ in 0..100 {
+            if let Some(delay) = throttle.record_failure(now) {
+                assert!(delay <= Duration::from_secs(30));
+            }
+        }
+        for _ in 0..50 {
+            assert_eq!(throttle.record_failure(now), Some(Duration::from_secs(30)));
+        }
+    }
+
+    #[test]
+    fn throttle_remaining_counts_down_and_expires() {
+        let base = Instant::now();
+        let mut throttle = AttemptThrottle::new();
+        throttle.record_failure(base);
+        throttle.record_failure(base);
+        assert_eq!(throttle.remaining(base), None);
+        assert_eq!(throttle.record_failure(base), Some(Duration::from_secs(2)));
+        assert_eq!(throttle.remaining(base), Some(Duration::from_secs(2)));
+        assert_eq!(
+            throttle.remaining(base + Duration::from_millis(500)),
+            Some(Duration::from_millis(1500))
+        );
+        assert_eq!(
+            throttle.remaining(base + Duration::from_millis(1999)),
+            Some(Duration::from_millis(1))
+        );
+        assert_eq!(throttle.remaining(base + Duration::from_secs(2)), None);
+        assert_eq!(throttle.remaining(base + Duration::from_secs(5)), None);
+    }
+
+    #[test]
+    fn throttle_success_clears_failures_and_lockout() {
+        let base = Instant::now();
+        let mut throttle = AttemptThrottle::new();
+        for _ in 0..4 {
+            throttle.record_failure(base);
+        }
+        assert!(throttle.remaining(base).is_some());
+        throttle.record_success();
+        assert_eq!(throttle.remaining(base), None);
+        assert_eq!(throttle.record_failure(base), None);
+        assert_eq!(throttle.record_failure(base), None);
+        assert_eq!(throttle.record_failure(base), Some(Duration::from_secs(2)));
     }
 }

@@ -1943,6 +1943,10 @@ const SPANISH_KEYS: &[(&str, &str)] = &[
         "OxideZap necesita WebKitGTK {minimum} o posterior. Este sistema tiene {version}; WhatsApp Web puede no cargar o el inicio de sesión por QR puede colgarse.",
     ),
     ("Unsupported WebKitGTK version", "Versión de WebKitGTK no compatible"),
+    (
+        "Too many incorrect attempts. Try again in {seconds} s.",
+        "Demasiados intentos incorrectos. Vuelve a intentar en {seconds} s.",
+    ),
     ("Restart now", "Reiniciar ahora"),
     ("Retry install", "Reintentar instalación"),
     (
@@ -3336,6 +3340,9 @@ fn spanish_translation(key: &str) -> Option<&'static str> {
             )
         }
         "Unsupported WebKitGTK version" => Some("Versión de WebKitGTK no compatible"),
+        "Too many incorrect attempts. Try again in {seconds} s." => {
+            Some("Demasiados intentos incorrectos. Vuelve a intentar en {seconds} s.")
+        }
         "Restart now" => Some("Reiniciar ahora"),
         "Retry install" => Some("Reintentar instalación"),
         "The checksum did not match, so the download was discarded." => {

@@ -1,9 +1,12 @@
+use std::time::{Duration, Instant};
+
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, Render, Subscription, Window, div, prelude::*, px,
 };
 
 use crate::app::AppModel;
 use crate::assets::ICON_SHIELD;
+use crate::lock::AttemptThrottle;
 use crate::ui::components::{
     app_icon, button, handle_focus_traversal, icon, register_field_tab_stop,
 };
@@ -14,9 +17,22 @@ pub struct LockWindow {
     password_field: Entity<TextField>,
     error: Option<String>,
     verifying: bool,
+    throttle: AttemptThrottle,
     focus_pending: bool,
     focus_handle: FocusHandle,
     appearance_subscription: Option<Subscription>,
+}
+
+fn wait_seconds(remaining: Duration) -> u64 {
+    remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)
+}
+
+fn throttle_message(remaining: Duration) -> String {
+    let seconds = wait_seconds(remaining).max(1);
+    tr!(
+        "Too many incorrect attempts. Try again in {seconds} s.",
+        seconds = seconds
+    )
 }
 
 impl LockWindow {
@@ -35,6 +51,7 @@ impl LockWindow {
             password_field,
             error: None,
             verifying: false,
+            throttle: AttemptThrottle::new(),
             focus_pending: false,
             focus_handle: cx.focus_handle(),
             appearance_subscription: None,
@@ -47,6 +64,13 @@ impl LockWindow {
 
     fn submit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.verifying {
+            return;
+        }
+        if let Some(remaining) = self.throttle.remaining(Instant::now()) {
+            self.error = Some(throttle_message(remaining));
+            self.password_field.update(cx, |field, cx| field.clear(cx));
+            self.focus_pending = true;
+            cx.notify();
             return;
         }
         let password = self.password_field.read(cx).content().to_string();
@@ -78,12 +102,16 @@ impl LockWindow {
     fn finish_verification(&mut self, verified: bool, cx: &mut Context<Self>) {
         self.verifying = false;
         if verified {
+            self.throttle.record_success();
             self.error = None;
             self.model
                 .update(cx, |model, cx| model.unlock_after_verification(cx));
             return;
         }
-        self.error = Some(t!("Incorrect password.").to_string());
+        self.error = Some(match self.throttle.record_failure(Instant::now()) {
+            Some(delay) => throttle_message(delay),
+            None => t!("Incorrect password.").to_string(),
+        });
         self.password_field.update(cx, |field, cx| field.clear(cx));
         self.focus_pending = true;
         cx.notify();
@@ -217,5 +245,25 @@ impl Render for LockWindow {
                         t!("The password is stored as an Argon2id hash in your config directory."),
                     )),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn throttle_message_rounds_up_and_keeps_at_least_one_second() {
+        assert_eq!(wait_seconds(Duration::from_secs(2)), 2);
+        assert_eq!(wait_seconds(Duration::from_millis(1500)), 2);
+        assert_eq!(wait_seconds(Duration::from_millis(1)), 1);
+        assert_eq!(
+            throttle_message(Duration::from_secs(30)),
+            "Too many incorrect attempts. Try again in 30 s."
+        );
+        assert_eq!(
+            throttle_message(Duration::ZERO),
+            "Too many incorrect attempts. Try again in 1 s."
+        );
     }
 }
