@@ -11,4 +11,20 @@ Keywords=WhatsApp;chat;messaging;
 StartupWMClass=oxidezap
 StartupNotify=true
 MimeType=x-scheme-handler/whatsapp;image/*;video/*;application/pdf;
+Actions=Toggle;Lock;Downloads;
 X-GNOME-UsesNotifications=true
+
+[Desktop Action Toggle]
+Name=Show or hide OxideZap
+Name[es]=Mostrar u ocultar OxideZap
+Exec=oxidezap --toggle
+
+[Desktop Action Lock]
+Name=Lock OxideZap
+Name[es]=Bloquear OxideZap
+Exec=oxidezap --lock
+
+[Desktop Action Downloads]
+Name=Open Download Center
+Name[es]=Abrir el centro de descargas
+Exec=oxidezap --downloads

@@ -86,7 +86,7 @@ That split matters:
 - **Launch at login** through an XDG autostart entry at `~/.config/autostart/oxidezap.desktop`.
 - **Link handling.** External `http(s)`, `mailto:`, and `tel:` links open in the system browser or application. `wa.me`, `chat.whatsapp.com`, and `web.whatsapp.com` links stay inside OxideZap. WhatsApp's internal `whatsapp.net` utility pages (such as the Flows cache manager) stay in the webview and never open a system browser tab. `whatsapp://` URLs are translated to their WhatsApp Web equivalents.
 - **Native Download Center.** WebKit downloads are tracked with live progress, status, account, size, timestamps, and destination in a bounded 500-entry history. Media saved from the media action menu is recorded the same way, so the Download Center doubles as the downloaded-media gallery per account. Cancel an active transfer, retry a failed one when WebKit exposed an HTTP(S) source, open the file or its folder, copy the path, or remove finished rows. Set a custom base folder and optionally organize files into per-account and `YYYY-MM` subfolders. Names are sanitized, collisions get a numbered suffix, and existing files are never overwritten. Open it from the tray or Settings.
-- **CLI control** with `--toggle`, `--hide`, `--lock`, `--quit`, `--account`, `--chat`, `--share`, `--dnd`, `--downloads`, `--status`, `--list-accounts`, and `--print-download-dirs`, plus URL and file forwarding to a running instance.
+- **CLI control** with `--toggle`, `--hide`, `--lock`, `--quit`, `--account`, `--chat`, `--share`, `--dnd`, `--downloads`, `--status`, `--list-accounts`, and `--print-download-dirs`, plus URL and file forwarding to a running instance. The desktop entry also exposes right-click actions for **Show or hide OxideZap**, **Lock OxideZap**, and **Open Download Center**.
 
 ### View-once messages
 
@@ -703,7 +703,7 @@ CI validates the Flatpak manifest and its vendored cargo sources JSON, desktop e
 - [x] Distribution packaging: Flatpak and AppImage artifacts, plus x86_64 and aarch64 tarballs
 - [ ] Native Wayland support without XWayland
 - [ ] Flathub publication
-- [ ] Broader desktop integration
+- [x] Broader desktop integration: MIME/open-with handling, `whatsapp://` links, autostart, launcher badge, tray, notifications, desktop-entry quick actions, and CLI forwarding
 
 ## Contributing
 
