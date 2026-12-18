@@ -30,6 +30,17 @@
     <binary>oxidezap</binary>
   </provides>
   <releases>
+    <release version="0.1.11" date="2026-12-17">
+      <description>
+        <p>Security and privacy hardening across the WebKit integration: sound
+        sticker conversions are validated, bounded, and run off the UI thread;
+        media transfers are capped and never auto-open executable files; account
+        ids, custom CSS, links, notifications, the app lock/boss key, download
+        layout, automatic updates, and the single-instance fallback are hardened.
+        Passwords are verified off the UI thread and the hotkey thread no longer
+        polls continuously.</p>
+      </description>
+    </release>
     <release version="0.1.10" date="2026-12-17">
       <description>
         <p>The installed launcher now provisions a verified WebKitGTK 2.48.1
