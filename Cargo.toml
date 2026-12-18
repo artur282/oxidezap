@@ -2,7 +2,7 @@
 name = "oxidezap"
 version = "0.1.12"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "A lightweight, native WhatsApp Web desktop client for Linux, built with Rust and GPUI."
 license = "MIT"
 repository = "https://github.com/artur282/oxidezap"
@@ -32,6 +32,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 include_dir = "0.7"
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 libc = "0.2.183"
+minisign-verify = "0.3.2"
 notify-rust = "4"
 open = "5"
 raw-window-handle = "0.6"
