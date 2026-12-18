@@ -5,9 +5,9 @@ use std::sync::Once;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, ShapedLine,
-    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill,
-    point, prelude::*, px, relative, rgb, rgba, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, Role,
+    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
+    fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -59,6 +59,7 @@ type EnterCallback = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 pub struct TextField {
     state: TextState,
     placeholder: SharedString,
+    accessible_label: Option<SharedString>,
     masked: bool,
     focus_handle: FocusHandle,
     on_enter: Option<EnterCallback>,
@@ -73,6 +74,7 @@ impl TextField {
         Self {
             state: TextState::new(DEFAULT_MAX_LENGTH),
             placeholder: placeholder.into(),
+            accessible_label: None,
             masked: false,
             focus_handle: cx.focus_handle(),
             on_enter: None,
@@ -80,6 +82,13 @@ impl TextField {
             last_bounds: None,
             is_selecting: false,
         }
+    }
+
+    /// Sets the accessible name announced for this field. Callers use the
+    /// visible field label when the placeholder is only a hint or example.
+    pub fn accessible_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.accessible_label = Some(label.into());
+        self
     }
 
     pub fn masked(mut self, masked: bool) -> Self {
@@ -570,8 +579,23 @@ impl Element for TextFieldElement {
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
+        let accessible_label = self
+            .accessible_label
+            .clone()
+            .unwrap_or_else(|| self.placeholder.clone());
+        let accessible_value = if self.masked {
+            MASK.repeat(self.state.content.graphemes(true).count())
+        } else {
+            self.state.content.clone()
+        };
 
         div()
+            .id(&self.focus_handle)
+            .role(Role::TextInput)
+            .aria_label(accessible_label)
+            .aria_description(self.placeholder.clone())
+            .aria_placeholder(self.placeholder.clone())
+            .aria_value(accessible_value)
             .flex()
             .items_center()
             .h(px(38.))

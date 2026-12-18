@@ -1,18 +1,19 @@
 use gpui::{
     AnyView, App, ClickEvent, Div, ElementId, Entity, FontWeight, IntoElement, KeyDownEvent,
-    Keystroke, Render, SharedString, StyleRefinement, Window, div, prelude::*, px, rgb, svg,
-    transparent_black,
+    Keystroke, Render, Role, SharedString, StyleRefinement, Toggled, Window, div, prelude::*, px,
+    rgb, svg, transparent_black,
 };
 
 use crate::theme::Theme;
 use crate::ui::text_input::TextField;
 
-// GPUI 0.2.2 has no AccessKit/AT-SPI bridge, so screen readers cannot inspect
-// the native shell, and it provides no `focus_ring` API. Keyboard access is
-// implemented with focus handles, tab stops and a theme-colored focus border.
-// GPUI activates a focused element's click listener with Enter/Space itself and
-// does not bind Tab, so every native window handles Tab and Shift+Tab at its
-// root.
+// GPUI Fast exposes an AccessKit/AT-SPI bridge and no `focus_ring` API.
+// Shared controls set accessible roles, names and toggle/selection state here so
+// every native window reports the same semantics to assistive technology.
+// Keyboard access is implemented with focus handles, tab stops and a
+// theme-colored focus border. GPUI activates a focused element's click listener
+// with Enter/Space itself and does not bind Tab, so every native window handles
+// Tab and Shift+Tab at its root.
 //
 // All interactive elements use index 0 so Tab order follows paint (visual)
 // order through the tab-stop insertion history.
@@ -48,9 +49,8 @@ fn focus_ring(color: gpui::Rgba) -> impl FnOnce(StyleRefinement) -> StyleRefinem
     move |style| style.border_2().border_color(color)
 }
 
-// GPUI 0.2.2 only renders tooltips while the pointer hovers the element and
-// exposes no accessible-name API, so icon-only controls get a hover tooltip as
-// the only label the framework allows.
+// GPUI only renders tooltips while the pointer hovers the element, so
+// icon-only controls also receive an accessible name through aria_label.
 struct TextTooltip {
     label: SharedString,
     theme: Theme,
@@ -136,6 +136,8 @@ pub fn button(
     };
     div()
         .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
         .tab_index(TAB_INDEX)
         .flex()
         .items_center()
@@ -165,6 +167,7 @@ pub fn titlebar_button(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let label = label.into();
+    let accessible_label = label.clone();
     let color = if danger {
         theme.danger
     } else {
@@ -172,6 +175,8 @@ pub fn titlebar_button(
     };
     div()
         .id(id)
+        .role(Role::Button)
+        .aria_label(accessible_label)
         .tab_index(TAB_INDEX)
         .flex()
         .items_center()
@@ -253,6 +258,10 @@ pub fn toggle_row(
     let description = description.into();
     div()
         .id(id)
+        .role(Role::Switch)
+        .aria_label(title.clone())
+        .aria_description(description.clone())
+        .aria_toggled(if value { Toggled::True } else { Toggled::False })
         .tab_index(TAB_INDEX)
         .flex()
         .items_center()
@@ -315,6 +324,7 @@ pub fn sidebar_item(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let label = label.into();
+    let accessible_label = label.clone();
     let color = if active {
         theme.accent
     } else {
@@ -327,6 +337,9 @@ pub fn sidebar_item(
     };
     div()
         .id(id)
+        .role(Role::Button)
+        .aria_label(accessible_label)
+        .aria_selected(active)
         .tab_index(TAB_INDEX)
         .flex()
         .items_center()
