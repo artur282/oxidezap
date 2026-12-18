@@ -84,9 +84,9 @@ fn text_tooltip(
     }
 }
 
-/// GPUI 0.2.2's `TextField` keeps its focus handle private but exposes it
-/// through `focus_handle`; marking that handle as a tab stop adds the field to
-/// the window tab order without changing the widget.
+/// The `TextField` keeps its focus handle private but exposes it through
+/// `focus_handle`; marking that handle as a tab stop adds the field to the
+/// window tab order without changing the widget.
 pub fn register_field_tab_stop(field: &Entity<TextField>, cx: &App) {
     field
         .read(cx)
@@ -212,6 +212,10 @@ pub fn section_header(
     let title = title.into();
     let description = description.into();
     div()
+        .id(format!("section-header-{title}"))
+        .role(Role::Heading)
+        .aria_label(title.clone())
+        .aria_description(description.clone())
         .flex()
         .flex_col()
         .gap(px(6.))
@@ -403,14 +407,22 @@ pub fn labeled_field(
         .gap(px(6.))
         .child(
             div()
+                .id(format!("labeled-field-label-{label}"))
+                .role(Role::Label)
+                .aria_label(label.clone())
+                .aria_value(label.clone())
                 .text_size(theme.font_px(12.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.text_muted)
-                .child(label),
+                .child(label.clone()),
         )
         .when_some(description, |style, description| {
             style.child(
                 div()
+                    .id(format!("labeled-field-description-{label}"))
+                    .role(Role::Label)
+                    .aria_description(description.clone())
+                    .aria_value(description.clone())
                     .text_size(theme.font_px(11.))
                     .text_color(theme.text_faint)
                     .child(description),

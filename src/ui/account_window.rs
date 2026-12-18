@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use gpui::{
     App, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable, IntoElement,
-    KeyDownEvent, MouseButton, Render, ResizeEdge, SharedString, Subscription, Window,
+    KeyDownEvent, MouseButton, Render, ResizeEdge, Role, SharedString, Subscription, Window,
     WindowCompositionSurface, div, prelude::*, px, rgb, rgba,
 };
 use raw_window_handle::RawWindowHandle;
@@ -299,6 +299,8 @@ impl Render for AccountWindow {
 
         let drag_area = div()
             .id("account-drag-area")
+            .role(Role::Group)
+            .aria_label(SharedString::from(name.clone()))
             .flex()
             .items_center()
             .gap(px(9.))
@@ -316,6 +318,10 @@ impl Render for AccountWindow {
             .child(account_avatar(&identity, 22.0, theme))
             .child(
                 div()
+                    .id(("account-title-name", 0usize))
+                    .role(Role::Label)
+                    .aria_label(SharedString::from(name.clone()))
+                    .aria_value(SharedString::from(name.clone()))
                     .text_size(theme.font_px(13.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme.text)
@@ -323,11 +329,29 @@ impl Render for AccountWindow {
             )
             .child(
                 div()
+                    .id(("account-title-appearance", 0usize))
+                    .role(Role::Label)
+                    .aria_label(SharedString::from(appearance.clone()))
+                    .aria_value(SharedString::from(appearance.clone()))
                     .text_size(px(11.))
                     .text_color(theme.text_faint)
                     .child(SharedString::from(appearance.clone())),
             )
-            .when(unread > 0, |style| style.child(unread_badge(unread, theme)));
+            .when(unread > 0, |style| {
+                let unread_label = if unread == 1 {
+                    tr!("{count} unread message", count = unread)
+                } else {
+                    tr!("{count} unread messages", count = unread)
+                };
+                style.child(
+                    div()
+                        .id(("account-title-unread", 0usize))
+                        .role(Role::Label)
+                        .aria_label(SharedString::from(unread_label.clone()))
+                        .aria_value(SharedString::from(unread_label))
+                        .child(unread_badge(unread, theme)),
+                )
+            });
 
         div()
             .size_full()
@@ -503,6 +527,9 @@ impl Render for AccountWindow {
                                 element
                                     .child(
                                         div()
+                                            .id(("account-suspended-title", 0usize))
+                                            .role(Role::Heading)
+                                            .aria_label(t!("Account suspended"))
                                             .text_size(theme.font_px(16.))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme.text)
@@ -510,6 +537,10 @@ impl Render for AccountWindow {
                                     )
                                     .child(
                                         div()
+                                            .id(("account-suspended-description", 0usize))
+                                            .role(Role::Label)
+                                            .aria_label(t!("WhatsApp Web is not running, so its memory was released. Your login, chats, and settings stay on disk."))
+                                            .aria_value(t!("WhatsApp Web is not running, so its memory was released. Your login, chats, and settings stay on disk."))
                                             .w(px(440.))
                                             .text_center()
                                             .text_size(theme.font_px(13.))
@@ -518,6 +549,10 @@ impl Render for AccountWindow {
                                     )
                                     .child(
                                         div()
+                                            .id(("account-suspended-hint", 0usize))
+                                            .role(Role::Label)
+                                            .aria_label(t!("Reactivating reloads WhatsApp Web and can take a few seconds. The current scroll position or an unsent draft may be lost."))
+                                            .aria_value(t!("Reactivating reloads WhatsApp Web and can take a few seconds. The current scroll position or an unsent draft may be lost."))
                                             .w(px(440.))
                                             .text_center()
                                             .text_size(theme.font_px(12.))
@@ -540,6 +575,9 @@ impl Render for AccountWindow {
                                 element
                                     .child(
                                         div()
+                                            .id(("account-resuming-title", 0usize))
+                                            .role(Role::Heading)
+                                            .aria_label(t!("Restoring WhatsApp Web…"))
                                             .text_size(theme.font_px(16.))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme.text)
@@ -547,6 +585,10 @@ impl Render for AccountWindow {
                                     )
                                     .child(
                                         div()
+                                            .id(("account-resuming-description", 0usize))
+                                            .role(Role::Label)
+                                            .aria_label(t!("Creating a fresh WebKit view. Your session is kept and the page will reconnect automatically."))
+                                            .aria_value(t!("Creating a fresh WebKit view. Your session is kept and the page will reconnect automatically."))
                                             .w(px(440.))
                                             .text_center()
                                             .text_size(theme.font_px(13.))
@@ -558,6 +600,10 @@ impl Render for AccountWindow {
                                 element
                                     .child(
                                         div()
+                                            .id(("account-connection-message", 0usize))
+                                            .role(Role::Label)
+                                            .aria_label(SharedString::from(connection_message))
+                                            .aria_value(SharedString::from(connection_message))
                                             .text_size(theme.font_px(13.))
                                             .text_color(theme.text_muted)
                                             .child(connection_message),
@@ -565,6 +611,10 @@ impl Render for AccountWindow {
                                     .when_some(connection_hint, |element, hint| {
                                         element.child(
                                             div()
+                                                .id(("account-connection-hint", 0usize))
+                                                .role(Role::Label)
+                                                .aria_label(SharedString::from(hint))
+                                                .aria_value(SharedString::from(hint))
                                                 .w(px(420.))
                                                 .text_center()
                                                 .text_size(theme.font_px(12.))
@@ -588,6 +638,9 @@ impl Render for AccountWindow {
                                 element
                                     .child(
                                         div()
+                                            .id(("account-crash-title", 0usize))
+                                            .role(Role::Heading)
+                                            .aria_label(t!("Could not recover WhatsApp Web"))
                                             .text_size(theme.font_px(16.))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme.text)
@@ -595,6 +648,10 @@ impl Render for AccountWindow {
                                     )
                                     .child(
                                         div()
+                                            .id(("account-crash-description", 0usize))
+                                            .role(Role::Label)
+                                            .aria_label(t!("The page kept crashing. Your session and messages are safe. Retry when you are ready."))
+                                            .aria_value(t!("The page kept crashing. Your session and messages are safe. Retry when you are ready."))
                                             .w(px(420.))
                                             .text_center()
                                             .text_size(theme.font_px(13.))
@@ -704,6 +761,10 @@ fn account_avatar(identity: &AccountIdentity, size: f32, theme: Theme) -> impl I
 
 fn drop_overlay(theme: Theme) -> impl IntoElement {
     div()
+        .id(("account-drop-overlay", 0usize))
+        .role(Role::Group)
+        .aria_label("Drop to attach")
+        .aria_description("Images, videos, PDFs, and files up to 64 MB stay in the preview until you send.")
         .absolute()
         .top(px(0.))
         .left(px(0.))
@@ -748,6 +809,10 @@ fn connection_badge(state: ConnectionState, theme: Theme) -> impl IntoElement {
         ConnectionState::Reconnecting => rgb(0xf0b429),
     };
     div()
+        .id(("account-connection-badge", 0usize))
+        .role(Role::Label)
+        .aria_label(state.label())
+        .aria_value(state.label())
         .flex()
         .items_center()
         .gap(px(6.))

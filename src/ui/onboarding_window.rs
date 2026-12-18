@@ -1,6 +1,6 @@
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, Render, SharedString,
-    Subscription, Window, div, prelude::*, px,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, Render, Role,
+    SharedString, Subscription, Window, div, prelude::*, px,
 };
 
 use crate::app::AppModel;
@@ -250,12 +250,19 @@ fn header(page: OnboardingPage, theme: Theme) -> AnyElement {
                         .gap(px(2.))
                         .child(
                             div()
+                                .id(("onboarding-kicker", 0usize))
+                                .role(Role::Label)
+                                .aria_label(t!("FIRST-RUN GUIDE"))
+                                .aria_value(t!("FIRST-RUN GUIDE"))
                                 .text_size(px(10.))
                                 .text_color(theme.text_faint)
                                 .child(t!("FIRST-RUN GUIDE")),
                         )
                         .child(
                             div()
+                                .id(("onboarding-title", 0usize))
+                                .role(Role::Heading)
+                                .aria_label(page.title())
                                 .text_size(px(20.))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text)
@@ -265,6 +272,13 @@ fn header(page: OnboardingPage, theme: Theme) -> AnyElement {
         )
         .child(
             div()
+                .id(("onboarding-step", 0usize))
+                .role(Role::Status)
+                .aria_label(tr!(
+                    "Step {step} of {total}",
+                    step = page.index() + 1,
+                    total = PAGE_COUNT
+                ))
                 .text_size(px(11.))
                 .text_color(theme.text_faint)
                 .child(tr!(
@@ -508,6 +522,10 @@ fn footer(
                 ))
                 .child(
                     div()
+                        .id(("onboarding-skip-hint", 0usize))
+                        .role(Role::Label)
+                        .aria_label(t!("Skipping hides this guide permanently."))
+                        .aria_value(t!("Skipping hides this guide permanently."))
                         .text_size(px(10.))
                         .text_color(theme.text_faint)
                         .child(t!("Skipping hides this guide permanently.")),
@@ -547,15 +565,25 @@ fn footer(
 }
 
 fn paragraph(text: impl Into<SharedString>, theme: Theme) -> AnyElement {
+    let text: SharedString = text.into();
     div()
+        .id(format!("onboarding-paragraph-{text}"))
+        .role(Role::Label)
+        .aria_label(text.clone())
+        .aria_value(text.clone())
         .text_size(px(13.))
         .text_color(theme.text_muted)
-        .child(text.into())
+        .child(text)
         .into_any_element()
 }
 
 fn bullet(title: &'static str, description: impl Into<SharedString>, theme: Theme) -> AnyElement {
+    let description: SharedString = description.into();
     div()
+        .id(format!("onboarding-bullet-{title}"))
+        .role(Role::Group)
+        .aria_label(SharedString::from(title))
+        .aria_description(description.clone())
         .flex()
         .items_center()
         .gap(px(10.))
@@ -576,7 +604,7 @@ fn bullet(title: &'static str, description: impl Into<SharedString>, theme: Them
                     div()
                         .text_size(px(12.))
                         .text_color(theme.text_muted)
-                        .child(description.into()),
+                        .child(description),
                 ),
         )
         .into_any_element()
@@ -584,6 +612,9 @@ fn bullet(title: &'static str, description: impl Into<SharedString>, theme: Them
 
 fn step(number: u32, description: &'static str, theme: Theme) -> AnyElement {
     div()
+        .id(format!("onboarding-step-{number}"))
+        .role(Role::Group)
+        .aria_label(SharedString::from(description))
         .flex()
         .items_center()
         .gap(px(10.))
@@ -612,6 +643,9 @@ fn step(number: u32, description: &'static str, theme: Theme) -> AnyElement {
 fn path_card(title: &'static str, rows: &[(&'static str, &str)], theme: Theme) -> AnyElement {
     let mut card = card(theme).child(
         div()
+            .id(format!("onboarding-path-title-{title}"))
+            .role(Role::Heading)
+            .aria_label(SharedString::from(title))
             .text_size(px(12.))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(theme.text_muted)
@@ -620,6 +654,10 @@ fn path_card(title: &'static str, rows: &[(&'static str, &str)], theme: Theme) -
     for (label, value) in rows {
         card = card.child(divider(theme)).child(
             div()
+                .id(format!("onboarding-path-row-{label}"))
+                .role(Role::Label)
+                .aria_label(SharedString::from(format!("{label}: {value}")))
+                .aria_value(SharedString::from(format!("{label}: {value}")))
                 .flex()
                 .justify_between()
                 .gap(px(16.))
@@ -646,6 +684,9 @@ fn warning_card(title: &'static str, description: &'static str, theme: Theme) ->
         .border_color(theme.accent)
         .child(
             div()
+                .id(format!("onboarding-warning-title-{title}"))
+                .role(Role::Heading)
+                .aria_label(SharedString::from(title))
                 .text_size(px(12.))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme.text)
@@ -653,6 +694,10 @@ fn warning_card(title: &'static str, description: &'static str, theme: Theme) ->
         )
         .child(
             div()
+                .id(format!("onboarding-warning-description-{title}"))
+                .role(Role::Label)
+                .aria_label(SharedString::from(description))
+                .aria_value(SharedString::from(description))
                 .text_size(px(12.))
                 .text_color(theme.text_muted)
                 .child(description),

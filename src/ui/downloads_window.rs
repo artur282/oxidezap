@@ -2,8 +2,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     App, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, Focusable, IntoElement,
-    KeyDownEvent, Render, Rgba, SharedString, Subscription, Window, div, prelude::*, px, relative,
-    uniform_list,
+    KeyDownEvent, Render, Rgba, Role, SharedString, Subscription, Window, div, prelude::*, px,
+    relative, uniform_list,
 };
 
 use crate::app::AppModel;
@@ -106,6 +106,9 @@ impl Render for DownloadsWindow {
                             .gap(px(2.))
                             .child(
                                 div()
+                                    .id(("downloads-title", 0usize))
+                                    .role(Role::Heading)
+                                    .aria_label(t!("Downloads"))
                                     .text_size(px(20.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.text)
@@ -113,6 +116,9 @@ impl Render for DownloadsWindow {
                             )
                             .child(
                                 div()
+                                    .id(("downloads-subtitle", 0usize))
+                                    .role(Role::Status)
+                                    .aria_label(SharedString::from(subtitle.clone()))
                                     .text_size(px(12.))
                                     .text_color(theme.text_muted)
                                     .child(SharedString::from(subtitle)),
@@ -145,7 +151,13 @@ impl Render for DownloadsWindow {
                     )),
             );
 
+        let base_dir_text = base_dir.display().to_string();
+        let folder_label = format!("{}: {base_dir_text}", t!("Saving to"));
         let folder_line = div()
+            .id(("downloads-folder", 0usize))
+            .role(Role::Label)
+            .aria_label(SharedString::from(folder_label.clone()))
+            .aria_value(SharedString::from(folder_label))
             .flex()
             .items_center()
             .gap(px(6.))
@@ -155,7 +167,7 @@ impl Render for DownloadsWindow {
             .child(
                 div()
                     .text_color(theme.text_muted)
-                    .child(SharedString::from(base_dir.display().to_string())),
+                    .child(SharedString::from(base_dir_text)),
             );
 
         let list = if records.is_empty() {
@@ -202,6 +214,10 @@ impl Render for DownloadsWindow {
             .child(divider(theme))
             .child(
                 div()
+                    .id(("downloads-footer", 0usize))
+                    .role(Role::Label)
+                    .aria_label(t!("Downloads are written straight to disk. In-progress rows can be cancelled; finished rows can be retried when WebKit exposed a source URL."))
+                    .aria_value(t!("Downloads are written straight to disk. In-progress rows can be cancelled; finished rows can be retried when WebKit exposed a source URL."))
                     .px(px(20.))
                     .py(px(8.))
                     .text_size(px(10.))
@@ -237,6 +253,16 @@ fn download_row(record: DownloadRecord, theme: Theme, model: Entity<AppModel>) -
     let started = format_started_at(record.started_at);
     let filename = record.filename.clone();
     let account = record.account_name.clone();
+    let status_label = crate::i18n::translate_dynamic(record.status.label());
+    let row_label = format!(
+        "{}: {filename}. {}: {account}. {}: {size}. {}: {progress_label}. {}: {status_label}. {}: {started}.",
+        t!("File"),
+        t!("Account"),
+        t!("Size"),
+        t!("Progress"),
+        t!("Status"),
+        t!("Started"),
+    );
 
     let file_cell = div()
         .flex()
@@ -312,6 +338,9 @@ fn download_row(record: DownloadRecord, theme: Theme, model: Entity<AppModel>) -
     let actions = row_actions(&record, theme, model);
 
     row_shell(theme)
+        .id(format!("download-row-{}", record.id))
+        .role(Role::Group)
+        .aria_label(SharedString::from(row_label))
         .h(px(54.))
         .child(file_cell)
         .child(
@@ -480,6 +509,8 @@ fn row_action(
     };
     div()
         .id(gpui::ElementId::Name(SharedString::from(id)))
+        .role(Role::Button)
+        .aria_label(SharedString::from(label))
         .tab_index(TAB_INDEX)
         .flex()
         .items_center()
@@ -515,6 +546,9 @@ fn empty_state(
         .child(app_icon(48.0))
         .child(
             div()
+                .id(("downloads-empty-title", 0usize))
+                .role(Role::Heading)
+                .aria_label(t!("No downloads yet"))
                 .text_size(px(16.))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.text)
@@ -522,6 +556,10 @@ fn empty_state(
         )
         .child(
             div()
+                .id(("downloads-empty-description", 0usize))
+                .role(Role::Label)
+                .aria_label(t!("Files saved from WhatsApp Web show their progress and history here. Blob and view-once media never reach this list."))
+                .aria_value(t!("Files saved from WhatsApp Web show their progress and history here. Blob and view-once media never reach this list."))
                 .max_w(px(420.))
                 .text_center()
                 .text_size(px(12.))

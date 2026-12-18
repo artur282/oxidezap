@@ -1,7 +1,8 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, Render, Subscription, Window, div, prelude::*, px,
+    App, Context, Entity, FocusHandle, Focusable, Render, Role, SharedString, Subscription, Window,
+    div, prelude::*, px,
 };
 
 use crate::app::AppModel;
@@ -40,6 +41,7 @@ impl LockWindow {
         let weak = cx.weak_entity();
         let password_field = cx.new(|cx| {
             TextField::new(t!("Password"), cx)
+                .accessible_label(t!("Password"))
                 .masked(true)
                 .on_enter(move |window, cx| {
                     let _ = weak.update(cx, |view, cx| view.submit(window, cx));
@@ -188,6 +190,9 @@ impl Render for LockWindow {
                                     .child(icon(ICON_SHIELD, 16.0, theme.accent))
                                     .child(
                                         div()
+                                            .id(("lock-title", 0usize))
+                                            .role(Role::Heading)
+                                            .aria_label(t!("OxideZap is locked"))
                                             .text_size(theme.font_px(18.))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme.text)
@@ -196,6 +201,14 @@ impl Render for LockWindow {
                             )
                             .child(
                                 div()
+                                    .id(("lock-description", 0usize))
+                                    .role(Role::Label)
+                                    .aria_label(t!(
+                                        "Enter your password to return to WhatsApp. Account windows stay hidden until you unlock."
+                                    ))
+                                    .aria_value(t!(
+                                        "Enter your password to return to WhatsApp. Account windows stay hidden until you unlock."
+                                    ))
                                     .text_size(theme.font_px(12.))
                                     .text_color(theme.text_muted)
                                     .child(t!(
@@ -212,6 +225,9 @@ impl Render for LockWindow {
                             .when_some(error, |style, error| {
                                 style.child(
                                     div()
+                                        .id(("lock-error", 0usize))
+                                        .role(Role::Alert)
+                                        .aria_label(SharedString::from(error.clone()))
                                         .text_size(theme.font_px(11.))
                                         .text_color(theme.danger)
                                         .child(error),

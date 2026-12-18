@@ -725,8 +725,8 @@ const SPANISH_KEYS: &[(&str, &str)] = &[
     ("For 1 hour", "Durante 1 hora"),
     ("Free disk space", "Espacio libre en disco"),
     (
-        "GPUI 0.2.2 has no AccessKit/AT-SPI bridge, so screen readers cannot inspect these native controls. Keyboard focus and the visible focus ring still work, and WhatsApp Web keeps WebKit's own accessibility tree.",
-        "GPUI 0.2.2 no tiene un puente AccessKit/AT-SPI, así que los lectores de pantalla no pueden inspeccionar estos controles nativos. El foco de teclado y el anillo de foco visible siguen funcionando, y WhatsApp Web conserva el árbol de accesibilidad propio de WebKit.",
+        "The native shell exposes AccessKit/AT-SPI roles, names, states, and actions to screen readers. Keyboard focus, Tab navigation, and the visible focus ring keep working, and WhatsApp Web keeps WebKit's own accessibility tree.",
+        "La carcasa nativa expone roles, nombres, estados y acciones AccessKit/AT-SPI a los lectores de pantalla. El foco de teclado, la navegación con Tab y el anillo de foco visible siguen funcionando, y WhatsApp Web conserva el árbol de accesibilidad propio de WebKit.",
     ),
     (
         "GPUI for the native shell · WebKitGTK for WhatsApp Web · Rust for everything in between.",
@@ -2395,9 +2395,9 @@ fn spanish_translation(key: &str) -> Option<&'static str> {
         "Follow the system theme" => Some("Seguir el tema del sistema"),
         "For 1 hour" => Some("Durante 1 hora"),
         "Free disk space" => Some("Espacio libre en disco"),
-        "GPUI 0.2.2 has no AccessKit/AT-SPI bridge, so screen readers cannot inspect these native controls. Keyboard focus and the visible focus ring still work, and WhatsApp Web keeps WebKit's own accessibility tree." => {
+        "The native shell exposes AccessKit/AT-SPI roles, names, states, and actions to screen readers. Keyboard focus, Tab navigation, and the visible focus ring keep working, and WhatsApp Web keeps WebKit's own accessibility tree." => {
             Some(
-                "GPUI 0.2.2 no tiene un puente AccessKit/AT-SPI, así que los lectores de pantalla no pueden inspeccionar estos controles nativos. El foco de teclado y el anillo de foco visible siguen funcionando, y WhatsApp Web conserva el árbol de accesibilidad propio de WebKit.",
+                "La carcasa nativa expone roles, nombres, estados y acciones AccessKit/AT-SPI a los lectores de pantalla. El foco de teclado, la navegación con Tab y el anillo de foco visible siguen funcionando, y WhatsApp Web conserva el árbol de accesibilidad propio de WebKit.",
             )
         }
         "GPUI for the native shell · WebKitGTK for WhatsApp Web · Rust for everything in between." => {

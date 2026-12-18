@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, ElementId, Entity, KeyDownEvent, Render, ScrollHandle,
-    SharedString, Subscription, Window, div, prelude::*, px, transparent_black,
+    AnyElement, App, ClickEvent, Context, ElementId, Entity, KeyDownEvent, Render, Role,
+    ScrollHandle, SharedString, Subscription, Window, div, prelude::*, px, transparent_black,
 };
 
 use crate::app::AppModel;
@@ -518,11 +518,11 @@ pub fn zoom_after(current: f64, direction: i8) -> f64 {
 
 // Native, keyboard-first command palette.
 //
-// GPUI 0.2.2 has no AccessKit/AT-SPI bridge, so the palette is not exposed as
-// a semantic widget tree. Keyboard access uses the search field as the single
-// tab stop; Tab is trapped in the field, Up/Down move a visible selection, and
-// Enter runs the selected command. The selected row is drawn with a
-// theme-colored marker and background.
+// The palette exposes AccessKit/AT-SPI roles, labels, and selected state for
+// its search field, rows, empty state, and footer. Keyboard access uses the
+// search field as the single tab stop; Tab is trapped in the field, Up/Down
+// move a visible selection, and Enter runs the selected command. The selected
+// row is drawn with a theme-colored marker and background.
 
 /// The floating palette view. It owns the query/selection model, the search
 /// field and the scroll handle; every command is dispatched through
@@ -541,7 +541,9 @@ impl CommandPalette {
     pub fn new(model: Entity<AppModel>, account_id: String, cx: &mut Context<Self>) -> Self {
         let commands = build_commands(&model.read(cx).command_palette_context(&account_id));
         let state = PaletteState::new(commands);
-        let search = cx.new(|cx| TextField::new(t!("Search commands…"), cx));
+        let search = cx.new(|cx| {
+            TextField::new(t!("Search commands…"), cx).accessible_label(t!("Search commands…"))
+        });
         register_field_tab_stop(&search, cx);
 
         let poll_search = search.clone();
@@ -746,6 +748,8 @@ fn search_row(
         .child(
             div()
                 .id("command-palette-close")
+                .role(Role::Button)
+                .aria_label(t!("Close"))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -785,6 +789,10 @@ fn command_row(
     };
     div()
         .id(ElementId::named_usize("command-palette-row", row))
+        .role(Role::Button)
+        .aria_label(SharedString::from(command.title.clone()))
+        .aria_description(kind.category())
+        .aria_selected(selected)
         .flex()
         .items_center()
         .gap(px(10.))
@@ -821,12 +829,19 @@ fn empty_state(theme: Theme) -> impl IntoElement {
         .gap(px(6.))
         .child(
             div()
+                .id(("command-palette-empty-title", 0usize))
+                .role(Role::Status)
+                .aria_label(t!("No matching commands"))
                 .text_size(px(14.))
                 .text_color(theme.text)
                 .child(t!("No matching commands")),
         )
         .child(
             div()
+                .id(("command-palette-empty-hint", 0usize))
+                .role(Role::Label)
+                .aria_label(t!("Try a different search."))
+                .aria_value(t!("Try a different search."))
                 .text_size(px(12.))
                 .text_color(theme.text_muted)
                 .child(t!("Try a different search.")),
@@ -845,12 +860,19 @@ fn footer(count: usize, theme: Theme) -> impl IntoElement {
         .border_color(theme.border)
         .child(
             div()
+                .id(("command-palette-count", 0usize))
+                .role(Role::Status)
+                .aria_label(SharedString::from(count_label.clone()))
                 .text_size(px(11.))
                 .text_color(theme.text_faint)
                 .child(SharedString::from(count_label)),
         )
         .child(
             div()
+                .id(("command-palette-hint", 0usize))
+                .role(Role::Label)
+                .aria_label(t!("↑/↓ Move · Enter Run · Esc Close"))
+                .aria_value(t!("↑/↓ Move · Enter Run · Esc Close"))
                 .text_size(px(11.))
                 .text_color(theme.text_faint)
                 .child(t!("↑/↓ Move · Enter Run · Esc Close")),

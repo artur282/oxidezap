@@ -4,8 +4,8 @@ use std::time::{Duration, SystemTime};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, Focusable, IntoElement,
-    KeyDownEvent, Render, SharedString, StatefulInteractiveElement, Subscription, Window, div,
-    prelude::*, px,
+    KeyDownEvent, Render, Role, SharedString, StatefulInteractiveElement, Subscription, Window,
+    div, prelude::*, px,
 };
 
 use crate::app::downloads::{
@@ -205,47 +205,82 @@ pub struct SettingsWindow {
 impl SettingsWindow {
     pub fn new(model: Entity<AppModel>, cx: &mut Context<Self>) -> Self {
         tracing::info!("SettingsWindow::new");
-        let password_field = cx.new(|cx| TextField::new(t!("New password"), cx).masked(true));
-        let confirm_field = cx.new(|cx| TextField::new(t!("Confirm password"), cx).masked(true));
+        let password_field = cx.new(|cx| {
+            TextField::new(t!("New password"), cx)
+                .accessible_label(t!("New password"))
+                .masked(true)
+        });
+        let confirm_field = cx.new(|cx| {
+            TextField::new(t!("Confirm password"), cx)
+                .accessible_label(t!("Confirm password"))
+                .masked(true)
+        });
         let shortcut = model.read(cx).settings.shortcut.clone();
         let boss_key = model.read(cx).settings.boss_key.clone();
         let palette_shortcut = model.read(cx).settings.command_palette_shortcut.clone();
-        let shortcut_field = cx.new(|cx| TextField::new("Ctrl+Shift+W", cx).with_content(shortcut));
-        let boss_key_field = cx.new(|cx| TextField::new("Ctrl+Shift+H", cx).with_content(boss_key));
+        let shortcut_field = cx.new(|cx| {
+            TextField::new("Ctrl+Shift+W", cx)
+                .accessible_label(t!("Show or hide OxideZap"))
+                .with_content(shortcut)
+        });
+        let boss_key_field = cx.new(|cx| {
+            TextField::new("Ctrl+Shift+H", cx)
+                .accessible_label(t!("Hide or restore every window"))
+                .with_content(boss_key)
+        });
         let palette_shortcut_field = cx.new(|cx| {
-            TextField::new(t!("Optional, e.g. Ctrl+Shift+K"), cx).with_content(palette_shortcut)
+            TextField::new(t!("Optional, e.g. Ctrl+Shift+K"), cx)
+                .accessible_label(t!("Optional global shortcut"))
+                .with_content(palette_shortcut)
         });
         let quiet_hours = model.read(cx).settings.do_not_disturb.schedule.clone();
-        let dnd_start_field =
-            cx.new(|cx| TextField::new("22:00", cx).with_content(quiet_hours.start.clone()));
-        let dnd_end_field =
-            cx.new(|cx| TextField::new("07:00", cx).with_content(quiet_hours.end.clone()));
+        let dnd_start_field = cx.new(|cx| {
+            TextField::new("22:00", cx)
+                .accessible_label(t!("Start"))
+                .with_content(quiet_hours.start.clone())
+        });
+        let dnd_end_field = cx.new(|cx| {
+            TextField::new("07:00", cx)
+                .accessible_label(t!("End"))
+                .with_content(quiet_hours.end.clone())
+        });
         let downloads_dir = model
             .read(cx)
             .settings
             .downloads_directory
             .clone()
             .unwrap_or_else(|| model.read(cx).paths.downloads_dir.display().to_string());
-        let downloads_dir_field =
-            cx.new(|cx| TextField::new(t!("Download folder"), cx).with_content(downloads_dir));
+        let downloads_dir_field = cx.new(|cx| {
+            TextField::new(t!("Download folder"), cx)
+                .accessible_label(t!("Download folder"))
+                .with_content(downloads_dir)
+        });
         let proxy = model.read(cx).settings.network.proxy.clone();
         let proxy_mode = proxy.mode;
         let proxy_protocol = proxy.manual.protocol;
         let proxy_host_field = cx.new(|cx| {
-            TextField::new("proxy.example.com", cx).with_content(proxy.manual.host.clone())
+            TextField::new("proxy.example.com", cx)
+                .accessible_label(t!("Host"))
+                .with_content(proxy.manual.host.clone())
         });
         let proxy_port_text = if proxy.manual.port == 0 {
             String::new()
         } else {
             proxy.manual.port.to_string()
         };
-        let proxy_port_field =
-            cx.new(|cx| TextField::new("8080", cx).with_content(proxy_port_text));
+        let proxy_port_field = cx.new(|cx| {
+            TextField::new("8080", cx)
+                .accessible_label(t!("Port"))
+                .with_content(proxy_port_text)
+        });
         let proxy_username_field = cx.new(|cx| {
-            TextField::new(t!("Optional username"), cx).with_content(proxy.manual.username.clone())
+            TextField::new(t!("Optional username"), cx)
+                .accessible_label(t!("Username"))
+                .with_content(proxy.manual.username.clone())
         });
         let proxy_password_field = cx.new(|cx| {
             TextField::new(t!("Optional password"), cx)
+                .accessible_label(t!("Password"))
                 .masked(true)
                 .with_content(proxy.manual.password.clone())
         });
@@ -477,6 +512,9 @@ impl SettingsWindow {
                             .when_some(error, |style, error| {
                                 style.child(
                                     div()
+                                        .id(SharedString::from(format!("settings-error-{}", error)))
+                                        .role(Role::Alert)
+                                        .aria_label(SharedString::from(error.clone()))
                                         .text_size(px(11.))
                                         .text_color(theme.danger)
                                         .child(error),
@@ -645,6 +683,7 @@ impl SettingsWindow {
                                         cx.listener(move |this, _event, _window, cx| {
                                             let field = cx.new(|cx| {
                                                 TextField::new(t!("Account name"), cx)
+                                                    .accessible_label(t!("Account name"))
                                                     .with_content(rename_name.clone())
                                             });
                                             register_field_tab_stop(&field, cx);
@@ -695,6 +734,12 @@ impl SettingsWindow {
             page = page.child(
                 card(theme).child(
                     div()
+                        .id(SharedString::from(format!(
+                            "settings-notice-{}",
+                            notice.text
+                        )))
+                        .role(Role::Alert)
+                        .aria_label(SharedString::from(notice.text.clone()))
                         .text_size(px(11.))
                         .text_color(if notice.error {
                             theme.danger
@@ -989,7 +1034,10 @@ impl SettingsWindow {
                 self.storage_confirm_error = None;
             }
             ConfirmationLevel::TypedName => {
-                let field = cx.new(|cx| TextField::new(t!("Account name"), cx));
+                let field = cx.new(|cx| {
+                    TextField::new(t!("Account name"), cx)
+                        .accessible_label(t!("Type the account name to confirm"))
+                });
                 register_field_tab_stop(&field, cx);
                 self.storage_confirm = Some(StorageConfirm::DeleteData {
                     account_id: account_id.to_string(),
@@ -1086,6 +1134,12 @@ impl SettingsWindow {
         if let Some(notice) = notice {
             summary = summary.child(
                 div()
+                    .id(SharedString::from(format!(
+                        "settings-notice-{}",
+                        notice.text
+                    )))
+                    .role(Role::Alert)
+                    .aria_label(SharedString::from(notice.text.clone()))
                     .text_size(theme.font_px(11.))
                     .text_color(if notice.error {
                         theme.danger
@@ -1363,6 +1417,9 @@ impl SettingsWindow {
                     .when_some(error, |style, error| {
                         style.child(
                             div()
+                                .id(SharedString::from(format!("settings-error-{}", error)))
+                                .role(Role::Alert)
+                                .aria_label(SharedString::from(error.clone()))
                                 .text_size(theme.font_px(11.))
                                 .text_color(theme.danger)
                                 .child(error),
@@ -1435,6 +1492,10 @@ impl SettingsWindow {
             theme_cards = theme_cards.child(
                 div()
                     .id(id)
+                    .role(Role::Button)
+                    .aria_label(mode.label())
+                    .aria_description(SharedString::from(description.clone()))
+                    .aria_selected(selected)
                     .tab_index(TAB_INDEX)
                     .flex()
                     .flex_col()
@@ -1671,7 +1732,7 @@ impl SettingsWindow {
                     div()
                         .text_size(theme.font_px(11.))
                         .text_color(theme.text_faint)
-                        .child(t!("GPUI 0.2.2 has no AccessKit/AT-SPI bridge, so screen readers cannot inspect these native controls. Keyboard focus and the visible focus ring still work, and WhatsApp Web keeps WebKit's own accessibility tree.")),
+                        .child(t!("The native shell exposes AccessKit/AT-SPI roles, names, states, and actions to screen readers. Keyboard focus, Tab navigation, and the visible focus ring keep working, and WhatsApp Web keeps WebKit's own accessibility tree.")),
                 ),
             )
             .into_any_element()
@@ -1815,6 +1876,12 @@ impl SettingsWindow {
         if let Some(notice) = feedback {
             card = card.child(
                 div()
+                    .id(SharedString::from(format!(
+                        "settings-notice-{}",
+                        notice.text
+                    )))
+                    .role(Role::Alert)
+                    .aria_label(SharedString::from(notice.text.clone()))
                     .text_size(theme.font_px(11.))
                     .text_color(if notice.error {
                         theme.danger
@@ -2093,6 +2160,9 @@ impl SettingsWindow {
             .when_some(self.dnd_error.clone(), |card, error| {
                 card.child(
                     div()
+                        .id(SharedString::from(format!("settings-error-{}", error)))
+                        .role(Role::Alert)
+                        .aria_label(SharedString::from(error.clone()))
                         .text_size(theme.font_px(11.))
                         .text_color(theme.danger)
                         .child(error),
@@ -2836,6 +2906,12 @@ impl SettingsWindow {
         if let Some(notice) = feedback {
             card = card.child(
                 div()
+                    .id(SharedString::from(format!(
+                        "settings-notice-{}",
+                        notice.text
+                    )))
+                    .role(Role::Alert)
+                    .aria_label(SharedString::from(notice.text.clone()))
                     .text_size(theme.font_px(11.))
                     .text_color(if notice.error {
                         theme.danger
@@ -3200,6 +3276,12 @@ impl SettingsWindow {
         if let Some(notice) = self.proxy_feedback.clone() {
             mode_card = mode_card.child(
                 div()
+                    .id(SharedString::from(format!(
+                        "settings-notice-{}",
+                        notice.text
+                    )))
+                    .role(Role::Alert)
+                    .aria_label(SharedString::from(notice.text.clone()))
                     .text_size(theme.font_px(11.))
                     .text_color(if notice.error {
                         theme.danger
@@ -3350,6 +3432,9 @@ impl SettingsWindow {
                     .when_some(error, |style, error| {
                         style.child(
                             div()
+                                .id(SharedString::from(format!("settings-error-{}", error)))
+                                .role(Role::Alert)
+                                .aria_label(SharedString::from(error.clone()))
                                 .text_size(theme.font_px(11.))
                                 .text_color(theme.danger)
                                 .child(error),
@@ -3422,6 +3507,9 @@ impl SettingsWindow {
                     .when_some(boss_error, |style, error| {
                         style.child(
                             div()
+                                .id(SharedString::from(format!("settings-error-{}", error)))
+                                .role(Role::Alert)
+                                .aria_label(SharedString::from(error.clone()))
                                 .text_size(theme.font_px(11.))
                                 .text_color(theme.danger)
                                 .child(error),
@@ -3473,6 +3561,9 @@ impl SettingsWindow {
                     .when_some(palette_error, |style, error| {
                         style.child(
                             div()
+                                .id(SharedString::from(format!("settings-error-{}", error)))
+                                .role(Role::Alert)
+                                .aria_label(SharedString::from(error.clone()))
                                 .text_size(theme.font_px(11.))
                                 .text_color(theme.danger)
                                 .child(error),
@@ -3540,6 +3631,9 @@ impl SettingsWindow {
                     .when_some(downloads_error, |style, error| {
                         style.child(
                             div()
+                                .id(SharedString::from(format!("settings-error-{}", error)))
+                                .role(Role::Alert)
+                                .aria_label(SharedString::from(error.clone()))
                                 .text_size(theme.font_px(11.))
                                 .text_color(theme.danger)
                                 .child(error),
@@ -3904,6 +3998,9 @@ impl SettingsWindow {
                     .when_some(feedback, |style, notice| {
                         style.child(
                             div()
+                                .id(SharedString::from(format!("settings-notice-{}", notice.text)))
+                                .role(Role::Alert)
+                                .aria_label(SharedString::from(notice.text.clone()))
                                 .text_size(theme.font_px(11.))
                                 .text_color(if notice.error {
                                     theme.danger
@@ -4058,6 +4155,9 @@ impl SettingsWindow {
             .when_some(error, |style, error| {
                 style.child(
                     div()
+                        .id(SharedString::from(format!("settings-error-{}", error)))
+                        .role(Role::Alert)
+                        .aria_label(SharedString::from(error.clone()))
                         .text_size(theme.font_px(11.))
                         .text_color(theme.danger)
                         .child(error),
@@ -4452,6 +4552,9 @@ impl SettingsWindow {
                     .when_some(diagnostics_feedback, |style, notice| {
                         style.child(
                             div()
+                                .id(SharedString::from(format!("settings-notice-{}", notice.text)))
+                                .role(Role::Alert)
+                                .aria_label(SharedString::from(notice.text.clone()))
                                 .text_size(theme.font_px(11.))
                                 .text_color(if notice.error {
                                     theme.danger
@@ -4465,6 +4568,9 @@ impl SettingsWindow {
                         style.child(
                             div()
                                 .id("diagnostics-preview-text")
+                                .role(Role::Label)
+                                .aria_label(SharedString::from(preview.clone()))
+                                .aria_value(SharedString::from(preview.clone()))
                                 .max_h(px(280.))
                                 .overflow_y_scroll()
                                 .p(px(10.))
