@@ -771,8 +771,8 @@ fn plan_install(
             format!("oxidezap-{tag}{APPIMAGE_ASSET_SUFFIX}")
         }
         UpdateTarget::Binary { .. } => {
-            let suffix = tarball_asset_suffix(&environment.architecture)
-                .ok_or(InstallFailure::NoAsset)?;
+            let suffix =
+                tarball_asset_suffix(&environment.architecture).ok_or(InstallFailure::NoAsset)?;
             format!("oxidezap-{tag}{suffix}")
         }
     };
@@ -852,8 +852,8 @@ fn run_install(
     match &plan.target {
         UpdateTarget::AppImage { path } => copy_file_to_executable(path, &asset_path),
         UpdateTarget::Binary { path } => {
-            let suffix = tarball_asset_suffix(&environment.architecture)
-                .ok_or(InstallFailure::NoAsset)?;
+            let suffix =
+                tarball_asset_suffix(&environment.architecture).ok_or(InstallFailure::NoAsset)?;
             let stem = plan
                 .asset_name
                 .strip_suffix(&suffix)
