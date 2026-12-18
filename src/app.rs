@@ -2534,6 +2534,26 @@ impl AppModel {
                 self.announce_connection(&account_id, decision);
                 self.refresh_account_window(&account_id, cx);
             }
+            GtkEvent::UnsupportedWebKit { version } => {
+                warn!(%version, "WebKitGTK is older than the required minimum");
+                self.errors.record(
+                    DiagnosticLevel::Warning,
+                    format!("WebKitGTK {version} is older than the required 2.46.1"),
+                );
+                if self.system_notification_allowed() {
+                    let body = tr!(
+                        "OxideZap needs WebKitGTK {minimum} or newer. This system has {version}; WhatsApp Web may not load or the QR login may hang.",
+                        minimum = "2.46.1",
+                        version = version
+                    );
+                    let content = self.notification_policy().system(
+                        self.locked,
+                        t!("Unsupported WebKitGTK version"),
+                        &body,
+                    );
+                    notify::notify_content(content, Some(&self.paths.runtime_icon()));
+                }
+            }
             GtkEvent::ReloadBlocked { account_id } => {
                 warn!(
                     account_id = %account_id,

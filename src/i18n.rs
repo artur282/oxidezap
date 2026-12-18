@@ -1938,6 +1938,11 @@ const SPANISH_KEYS: &[(&str, &str)] = &[
         "OxideZap downloads the release and checks its SHA-256 checksum before replacing the executable.",
         "OxideZap descarga la versión y comprueba su checksum SHA-256 antes de reemplazar el ejecutable.",
     ),
+    (
+        "OxideZap needs WebKitGTK {minimum} or newer. This system has {version}; WhatsApp Web may not load or the QR login may hang.",
+        "OxideZap necesita WebKitGTK {minimum} o posterior. Este sistema tiene {version}; WhatsApp Web puede no cargar o el inicio de sesión por QR puede colgarse.",
+    ),
+    ("Unsupported WebKitGTK version", "Versión de WebKitGTK no compatible"),
     ("Restart now", "Reiniciar ahora"),
     ("Retry install", "Reintentar instalación"),
     (
@@ -3325,6 +3330,12 @@ fn spanish_translation(key: &str) -> Option<&'static str> {
                 "OxideZap descarga la versión y comprueba su checksum SHA-256 antes de reemplazar el ejecutable.",
             )
         }
+        "OxideZap needs WebKitGTK {minimum} or newer. This system has {version}; WhatsApp Web may not load or the QR login may hang." => {
+            Some(
+                "OxideZap necesita WebKitGTK {minimum} o posterior. Este sistema tiene {version}; WhatsApp Web puede no cargar o el inicio de sesión por QR puede colgarse.",
+            )
+        }
+        "Unsupported WebKitGTK version" => Some("Versión de WebKitGTK no compatible"),
         "Restart now" => Some("Reiniciar ahora"),
         "Retry install" => Some("Reintentar instalación"),
         "The checksum did not match, so the download was discarded." => {

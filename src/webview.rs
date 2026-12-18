@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result, anyhow};
-use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
-use glib::translate::{ToGlibPtr, ToGlibPtrMut, from_glib_full};
+use anyhow::{anyhow, Context, Result};
+use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
+use glib::translate::{from_glib_full, ToGlibPtr, ToGlibPtrMut};
 use gtk::prelude::*;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -28,14 +28,14 @@ use x11rb::protocol::xproto::{
 };
 
 use crate::app::downloads::{
-    DOWNLOAD_PROGRESS_INTERVAL, DownloadLayout, discard_empty_reservation, sanitize_filename,
+    discard_empty_reservation, sanitize_filename, DownloadLayout, DOWNLOAD_PROGRESS_INTERVAL,
 };
 use crate::links::{self, LinkAction};
 use crate::paths::Paths;
 use crate::settings::performance::PerformanceCadence;
 use crate::settings::storage::{self, StorageOperation};
 use crate::settings::{
-    AppearanceSettings, ProxyMode, ProxySettings, WritingSettings, validate_custom_css,
+    validate_custom_css, AppearanceSettings, ProxyMode, ProxySettings, WritingSettings,
 };
 use crate::sound_stickers::{self, MESSAGE_HANDLER};
 use crate::unread::parse_unread;
@@ -54,6 +54,15 @@ pub const WHATSAPP_URL: &str = "https://web.whatsapp.com/";
 const CUSTOM_CSS_ALLOW_PATTERNS: &[&str] = &["https://web.whatsapp.com/*"];
 /// At most this many ffmpeg sticker conversions may run at once.
 const MAX_CONCURRENT_STICKER_CONVERSIONS: u32 = 2;
+/// Minimum WebKitGTK release supported by OxideZap. Older builds miss APIs
+/// and can hang WhatsApp Web at the QR login.
+const MIN_WEBKIT_VERSION: (u32, u32, u32) = (2, 46, 1);
+
+/// Whether a WebKitGTK version is at least [`MIN_WEBKIT_VERSION`]. Compared
+/// component-by-component so newer branches and minor releases pass.
+pub fn webkit_version_supported(major: u32, minor: u32, micro: u32) -> bool {
+    (major, minor, micro) >= MIN_WEBKIT_VERSION
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadState {
@@ -102,6 +111,11 @@ pub enum GtkEvent {
     ConnectionState {
         account_id: String,
         report: ConnectionReport,
+    },
+    /// The GTK thread found a WebKitGTK older than the required minimum.
+    /// Startup continues so the user sees the warning instead of a silent exit.
+    UnsupportedWebKit {
+        version: String,
     },
     ReloadBlocked {
         account_id: String,
@@ -523,6 +537,19 @@ pub fn spawn(events: Sender<GtkEvent>, downloads_dir: PathBuf) -> Result<GtkHand
                 return;
             }
             install_css();
+            // SAFETY: the WebKitGTK version getters only return library
+            // constants and do not require GTK or WebKit to be initialized.
+            let (major, minor, micro) = unsafe {
+                (
+                    webkit2gtk::ffi::webkit_get_major_version(),
+                    webkit2gtk::ffi::webkit_get_minor_version(),
+                    webkit2gtk::ffi::webkit_get_micro_version(),
+                )
+            };
+            if !webkit_version_supported(major, minor, micro) {
+                let version = format!("{major}.{minor}.{micro}");
+                let _ = events.send(GtkEvent::UnsupportedWebKit { version });
+            }
             let x11 = match X11::connect() {
                 Ok(x11) => x11,
                 Err(error) => {
@@ -4910,6 +4937,15 @@ fn mime_for_path(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webkit_version_requires_at_least_2_46_1() {
+        assert!(webkit_version_supported(2, 46, 1));
+        assert!(!webkit_version_supported(2, 46, 0));
+        assert!(!webkit_version_supported(2, 45, 9));
+        assert!(webkit_version_supported(2, 50, 0));
+        assert!(webkit_version_supported(3, 0, 0));
+    }
 
     #[test]
     fn composition_bounds_convert_device_pixels_to_logical_pixels() {
