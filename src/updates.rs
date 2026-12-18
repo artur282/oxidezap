@@ -25,10 +25,11 @@ const CHECKSUMS_SIGNATURE_ASSET: &str = "SHA256SUMS.minisig";
 /// Base64 minisign public key pinned for release `SHA256SUMS.minisig`. The
 /// matching secret key is provisioned only as a GitHub Actions secret.
 const MINISIGN_PUBLIC_KEY: &str = "RWTHtKV8BNJ3iIyY8mDsP8UYEC0E4cvep6H/yKqRjCv1FGMWmxxIZWd/";
-/// Only x86_64 release assets are published.
-const UPDATE_ARCH: &str = "x86_64";
+/// Binary tarballs are published for these architectures; AppImages only for
+/// x86_64.
+const BINARY_ARCHITECTURES: [&str; 2] = ["x86_64", "aarch64"];
+const APPIMAGE_ARCH: &str = "x86_64";
 const APPIMAGE_ASSET_SUFFIX: &str = "-x86_64.AppImage";
-const TARBALL_ASSET_SUFFIX: &str = "-x86_64-linux.tar.gz";
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_ASSET_BYTES: u64 = 512 * 1024 * 1024;
 const REQUEST_TIMEOUT_SECONDS: &str = "10";
@@ -142,7 +143,10 @@ impl InstallEnvironment {
         if self.flatpak {
             return UpdateSupport::Flatpak;
         }
-        if self.architecture != UPDATE_ARCH {
+        if binary_architecture(&self.architecture).is_none() {
+            return UpdateSupport::UnsupportedPlatform;
+        }
+        if self.appimage.is_some() && self.architecture != APPIMAGE_ARCH {
             return UpdateSupport::UnsupportedPlatform;
         }
         if self.appimage.is_some() || self.executable.is_some() {
@@ -738,6 +742,18 @@ struct InstallPlan {
     signature_url: String,
 }
 
+/// Returns the architecture only when it has a published binary tarball.
+fn binary_architecture(architecture: &str) -> Option<&str> {
+    BINARY_ARCHITECTURES
+        .contains(&architecture)
+        .then_some(architecture)
+}
+
+fn tarball_asset_suffix(architecture: &str) -> Option<String> {
+    let architecture = binary_architecture(architecture)?;
+    Some(format!("-{architecture}-linux.tar.gz"))
+}
+
 fn plan_install(
     tag: &str,
     environment: &InstallEnvironment,
@@ -748,8 +764,17 @@ fn plan_install(
     }
     let target = environment.target().ok_or(InstallFailure::NoAsset)?;
     let asset_name = match &target {
-        UpdateTarget::AppImage { .. } => format!("oxidezap-{tag}{APPIMAGE_ASSET_SUFFIX}"),
-        UpdateTarget::Binary { .. } => format!("oxidezap-{tag}{TARBALL_ASSET_SUFFIX}"),
+        UpdateTarget::AppImage { .. } => {
+            if environment.architecture != APPIMAGE_ARCH {
+                return Err(InstallFailure::NoAsset);
+            }
+            format!("oxidezap-{tag}{APPIMAGE_ASSET_SUFFIX}")
+        }
+        UpdateTarget::Binary { .. } => {
+            let suffix = tarball_asset_suffix(&environment.architecture)
+                .ok_or(InstallFailure::NoAsset)?;
+            format!("oxidezap-{tag}{suffix}")
+        }
     };
     Ok(InstallPlan {
         asset_url: format!("{RELEASE_DOWNLOAD_PREFIX}{tag}/{asset_name}"),
@@ -786,7 +811,7 @@ fn install_release(
     }
     let work = cache_directory.join("updates");
     crate::paths::create_private_dir(&work).map_err(|_| InstallFailure::Download)?;
-    let result = run_install(&plan, &work);
+    let result = run_install(&plan, &work, environment);
     // The archive, the checksum list and its signature are single-use.
     let _ = fs::remove_file(work.join(&plan.asset_name));
     let _ = fs::remove_file(work.join(CHECKSUMS_ASSET));
@@ -794,7 +819,11 @@ fn install_release(
     result
 }
 
-fn run_install(plan: &InstallPlan, work: &Path) -> Result<(), InstallFailure> {
+fn run_install(
+    plan: &InstallPlan,
+    work: &Path,
+    environment: &InstallEnvironment,
+) -> Result<(), InstallFailure> {
     let checksums_path = work.join(CHECKSUMS_ASSET);
     let signature_path = work.join(CHECKSUMS_SIGNATURE_ASSET);
     download(&plan.checksums_url, &checksums_path)?;
@@ -823,9 +852,11 @@ fn run_install(plan: &InstallPlan, work: &Path) -> Result<(), InstallFailure> {
     match &plan.target {
         UpdateTarget::AppImage { path } => copy_file_to_executable(path, &asset_path),
         UpdateTarget::Binary { path } => {
+            let suffix = tarball_asset_suffix(&environment.architecture)
+                .ok_or(InstallFailure::NoAsset)?;
             let stem = plan
                 .asset_name
-                .strip_suffix(TARBALL_ASSET_SUFFIX)
+                .strip_suffix(&suffix)
                 .ok_or(InstallFailure::NoAsset)?;
             extract_binary_to_executable(&asset_path, stem, path)
         }
@@ -1461,7 +1492,7 @@ mod tests {
         assert_eq!(flatpak.support(false), UpdateSupport::Flatpak);
 
         let other_arch = InstallEnvironment {
-            architecture: "aarch64".to_string(),
+            architecture: "riscv64".to_string(),
             ..environment()
         };
         assert_eq!(
@@ -1514,6 +1545,60 @@ mod tests {
             "https://github.com/artur282/oxidezap/releases/download/v0.2.0/oxidezap-v0.2.0-x86_64-linux.tar.gz"
         );
         assert!(matches!(binary.target, UpdateTarget::Binary { .. }));
+    }
+
+    #[test]
+    fn aarch64_binary_installs_are_supported_and_plan_the_aarch64_tarball() {
+        let environment = InstallEnvironment {
+            architecture: "aarch64".to_string(),
+            ..environment()
+        };
+        assert_eq!(environment.support(false), UpdateSupport::Supported);
+        let plan = plan_install("v0.2.0", &environment).expect("a plan");
+        assert_eq!(plan.asset_name, "oxidezap-v0.2.0-aarch64-linux.tar.gz");
+        assert_eq!(
+            plan.asset_url,
+            "https://github.com/artur282/oxidezap/releases/download/v0.2.0/oxidezap-v0.2.0-aarch64-linux.tar.gz"
+        );
+        assert!(matches!(plan.target, UpdateTarget::Binary { .. }));
+    }
+
+    #[test]
+    fn aarch64_appimages_are_not_supported() {
+        let environment = InstallEnvironment {
+            appimage: Some(PathBuf::from("/home/test/OxideZap.AppImage")),
+            executable: None,
+            architecture: "aarch64".to_string(),
+            ..environment()
+        };
+        assert_eq!(
+            environment.support(false),
+            UpdateSupport::UnsupportedPlatform
+        );
+        assert_eq!(
+            plan_install("v0.2.0", &environment),
+            Err(InstallFailure::NoAsset)
+        );
+    }
+
+    #[test]
+    fn unknown_architectures_are_rejected() {
+        for architecture in ["riscv64", "arm", "x86", "", "x86_64/../evil"] {
+            let environment = InstallEnvironment {
+                architecture: architecture.to_string(),
+                ..environment()
+            };
+            assert_eq!(
+                environment.support(false),
+                UpdateSupport::UnsupportedPlatform,
+                "{architecture}"
+            );
+            assert_eq!(
+                plan_install("v0.2.0", &environment),
+                Err(InstallFailure::NoAsset),
+                "{architecture}"
+            );
+        }
     }
 
     #[test]
