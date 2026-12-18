@@ -4185,7 +4185,7 @@ dependencies = [
 
 [[package]]
 name = "oxidezap"
-version = "0.1.12"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "argon2",

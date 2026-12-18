@@ -24,7 +24,7 @@ OxideZap is an open-source **WhatsApp Web desktop client for Linux**. It gives W
 
 The native shell is written in **Rust** and rendered with **[GPUI](https://gpui.rs)**, the GPU-accelerated UI framework behind [Zed](https://zed.dev). The WhatsApp Web page itself runs in **WebKitGTK**, the web engine already shipped by most Linux distributions. There is no Electron, no bundled Chromium, and no Node.js runtime. OxideZap can also create and send sound stickers from a video, GIF or image directly in WhatsApp Web.
 
-OxideZap is early-stage software. Version 0.1.12 implements the features described below, but the project is still young and Linux with X11 or XWayland is the only supported platform.
+OxideZap 1.0.0 implements the features described below. Linux with X11 or XWayland is the supported platform; see [Limitations](#limitations) for native Wayland, accessibility, and packaging constraints.
 
 ## Why GPUI?
 
@@ -97,7 +97,7 @@ WhatsApp Web deliberately blocks view-once media on desktop and shows a message 
 | Component | Requirement |
 | --- | --- |
 | OS | Linux with X11 or XWayland |
-| WebKitGTK | `webkit2gtk-4.1` **>= 2.46.1** (older versions can hang WhatsApp's QR login) |
+| WebKitGTK | `webkit2gtk-4.1` **>= 2.46.1** (older versions warn at startup and can hang WhatsApp's QR login) |
 | GTK | GTK 3 |
 | GPU | Vulkan-capable GPU and driver (GPUI uses Vulkan through Blade) |
 | Rust | Stable, 1.88 or newer |
@@ -210,7 +210,7 @@ update-desktop-database ~/.local/share/applications
 Each release publishes `oxidezap-vVERSION-x86_64.flatpak`. The bundle targets the GNOME 51 runtime and exports the desktop entry, icon, AppStream metadata, and the `whatsapp://` handler.
 
 ```bash
-flatpak install --user ./oxidezap-v0.1.12-x86_64.flatpak
+flatpak install --user ./oxidezap-v1.0.0-x86_64.flatpak
 # If the desktop did not register the handler automatically:
 xdg-mime default io.github.artur282.OxideZap.desktop x-scheme-handler/whatsapp
 flatpak run io.github.artur282.OxideZap
@@ -251,10 +251,10 @@ Each release publishes `oxidezap-vVERSION-x86_64.AppImage`. It bundles the Oxide
 On top of the [system requirements](#requirements), the AppImage needs glibc 2.39 or newer (it is built on Ubuntu 24.04) and FUSE support to mount it: a `/dev/fuse` device and a setuid `fusermount`/`fusermount3` helper (`fuse3` on Ubuntu 24.04). The pinned static runtime does not need `libfuse2`. Without FUSE, use the runtime's extract-and-run flag:
 
 ```bash
-chmod +x oxidezap-v0.1.12-x86_64.AppImage
-./oxidezap-v0.1.12-x86_64.AppImage
+chmod +x oxidezap-v1.0.0-x86_64.AppImage
+./oxidezap-v1.0.0-x86_64.AppImage
 # or, without FUSE:
-./oxidezap-v0.1.12-x86_64.AppImage --appimage-extract-and-run
+./oxidezap-v1.0.0-x86_64.AppImage --appimage-extract-and-run
 ```
 
 `AppRun` checks the dynamic linker before starting and prints the package names to install when WebKitGTK, GTK 3, or another required library is missing. To integrate the AppImage with the desktop and the `whatsapp://` handler, use AppImageLauncher or extract the desktop entry and icon with `--appimage-extract` and install them manually. There is no uninstall step: remove the AppImage file. Settings and accounts remain in the native paths under `~/.config/oxidezap/` and `~/.local/share/oxidezap/`.
@@ -371,7 +371,7 @@ Every action is forwarded to the running instance over the local single-instance
 `--status` prints stable `key: value` lines:
 
 ```text
-version: 0.1.12
+version: 1.0.0
 running: true
 accounts: 2
 active_account: 8a4e...
@@ -699,9 +699,10 @@ CI validates the Flatpak manifest and its vendored cargo sources JSON, desktop e
 - [x] v0.1.10: automatic verified WebKitGTK WebRTC runtime for calls, host-scaled WebKit memory pressure limits, and emergency hidden-account release under low RAM
 - [x] v0.1.11: security, privacy, and robustness hardening across WebKit message handlers, settings validation, notifications, lock/boss windows, download layout, automatic updates, and runtime fallbacks
 - [x] v0.1.12: the WebRTC launcher mounts the default and configured download folders writable so WebKit and media downloads work inside the sandbox
-- [x] Distribution packaging: Flatpak and AppImage artifacts
+- [x] v1.0.0: signed updates, dependency audit gate, SHA-pinned CI, vendored Flatpak sources, startup WebKitGTK check, lock throttling, Open with MIME/file URIs, scrubbed crash log, and aarch64 tarballs
+- [x] Distribution packaging: Flatpak and AppImage artifacts, plus x86_64 and aarch64 tarballs
 - [ ] Native Wayland support without XWayland
-- [ ] Flathub publication and aarch64 packaging artifacts
+- [ ] Flathub publication
 - [ ] Broader desktop integration
 
 ## Contributing

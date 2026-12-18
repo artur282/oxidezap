@@ -30,6 +30,18 @@
     <binary>oxidezap</binary>
   </provides>
   <releases>
+    <release version="1.0.0" date="2026-12-18">
+      <description>
+        <p>Security and reliability milestone: release checksums are signed with
+        minisign and verified before automatic updates; dependencies are audited
+        in CI with SHA-pinned GitHub Actions; the Flatpak manifest builds offline
+        from vendored Cargo sources; startup warns on unsupported WebKitGTK;
+        failed lock attempts are throttled; file managers can open images, videos
+        and PDFs with OxideZap including multiple files and file URIs; panics
+        write a scrubbed crash report; and aarch64 release tarballs are
+        published alongside the x86_64 and AppImage assets.</p>
+      </description>
+    </release>
     <release version="0.1.12" date="2026-12-18">
       <description>
         <p>The WebRTC launcher now resolves and bind-mounts the platform default
@@ -82,7 +94,8 @@
         left to their package manager, and a failed download or checksum never
         touches the current executable.</p>
       </description>
-    </release>    <release version="0.1.7" date="2026-12-06">
+    </release>
+    <release version="0.1.7" date="2026-12-06">
       <description>
         <p>Each account now embeds WebKit in the GPUI window composition
         surface, so the page follows the window layout without the manual X11
