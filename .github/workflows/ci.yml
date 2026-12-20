@@ -72,6 +72,26 @@ jobs:
           dbus-run-session -- timeout 90 xvfb-run -a -s "-screen 0 1280x800x24" \
             target/ci-release/oxidezap --smoke-test
 
+  windows:
+    name: Windows build
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: oxidezap-windows
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build Windows binary
+        run: cargo build --locked
+
   audit:
     name: Audit dependencies
     runs-on: ubuntu-24.04

@@ -5,26 +5,26 @@
 <h1 align="center">OxideZap</h1>
 
 <p align="center">
-  <strong>A lightweight, native WhatsApp Web desktop client for Linux, built with Rust and GPUI.</strong>
+  <strong>A lightweight, native WhatsApp Web desktop client for Linux and Windows, built with Rust and GPUI.</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/artur282/oxidezap/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/artur282/oxidezap/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://github.com/artur282/oxidezap/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/artur282/oxidezap?label=release"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/artur282/oxidezap"></a>
-  <img alt="Platform: Linux" src="https://img.shields.io/badge/platform-Linux-informational">
+  <img alt="Platform: Linux and Windows" src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-informational">
   <img alt="Built with Rust and GPUI" src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-orange">
 </p>
 
-> **Unofficial, independent project.** OxideZap is not affiliated with, endorsed by, or sponsored by WhatsApp or Meta. It loads the official [`web.whatsapp.com`](https://web.whatsapp.com) interface in the system WebKitGTK engine and wraps it in a native Rust shell.
+> **Unofficial, independent project.** OxideZap is not affiliated with, endorsed by, or sponsored by WhatsApp or Meta. It loads the official [`web.whatsapp.com`](https://web.whatsapp.com) interface in the system WebKitGTK engine on Linux or WebView2 on Windows and wraps it in a native Rust shell.
 
 ## What is OxideZap?
 
-OxideZap is an open-source **WhatsApp Web desktop client for Linux**. It gives WhatsApp Web the desktop conveniences a browser tab cannot offer: a system tray, native notifications, multiple isolated accounts, an application lock, a global show/hide shortcut, and a native settings window.
+OxideZap is an open-source **WhatsApp Web desktop client for Linux and Windows**. It gives WhatsApp Web the desktop conveniences a browser tab cannot offer: a system tray, native notifications, multiple isolated accounts, an application lock, a global show/hide shortcut, and a native settings window.
 
-The native shell is written in **Rust** and rendered with **[GPUI](https://gpui.rs)**, the GPU-accelerated UI framework behind [Zed](https://zed.dev). The WhatsApp Web page itself runs in **WebKitGTK**, the web engine already shipped by most Linux distributions. There is no Electron, no bundled Chromium, and no Node.js runtime. OxideZap can also create and send sound stickers from a video, GIF or image directly in WhatsApp Web.
+The native shell is written in **Rust** and rendered with **[GPUI](https://gpui.rs)**, the GPU-accelerated UI framework behind [Zed](https://zed.dev). The WhatsApp Web page itself runs in **WebKitGTK** on Linux, the web engine already shipped by most Linux distributions, and in the system **WebView2 Runtime** on Windows. There is no Electron, no bundled Chromium, and no Node.js runtime. OxideZap can also create and send sound stickers from a video, GIF or image directly in WhatsApp Web.
 
-OxideZap 1.1.0 implements the features described below. Linux with X11 or XWayland is the supported platform; the native shell exposes AT-SPI accessibility semantics and stores manual proxy passwords in the desktop Secret Service keyring. See [Limitations](#limitations) for native Wayland and packaging constraints.
+OxideZap 1.1.0 implements the features described below. Linux with X11 or XWayland and 64-bit Windows 10/11 with WebView2 are supported; the Linux build exposes AT-SPI accessibility semantics and both builds store manual proxy passwords in the OS keyring (Secret Service on Linux, Credential Manager on Windows). See [Limitations](#limitations) for native Wayland, Windows feature gaps, and packaging constraints.
 
 ## Why GPUI?
 
@@ -41,7 +41,7 @@ That split matters:
 
 ### Accounts
 
-- **Multiple WhatsApp accounts at once.** Each account gets its own GPUI window and its own WebKit data store (cookies, local storage, IndexedDB, caches) under `~/.local/share/oxidezap/accounts/<uuid>/`.
+- **Multiple WhatsApp accounts at once.** Each account gets its own GPUI window and its own isolated webview data store (cookies, local storage, IndexedDB, caches) under the platform application data directory (`~/.local/share/oxidezap/accounts/<uuid>/` on Linux, `%LOCALAPPDATA%\oxidezap\accounts\<uuid>\` on Windows).
 - **Add, rename, remove, and open accounts** from the native settings window.
 - **Persistent login.** Scan the QR code once and stay signed in across restarts.
 - **Per-account unread counts**, notifications, and tray entries.
@@ -95,15 +95,17 @@ WhatsApp Web deliberately blocks view-once media on desktop and shows a message 
 
 ## Requirements
 
-| Component | Requirement |
-| --- | --- |
-| OS | Linux with X11 or XWayland |
-| WebKitGTK | `webkit2gtk-4.1` **>= 2.46.1** (older versions warn at startup and can hang WhatsApp's QR login) |
-| GTK | GTK 3 |
-| GPU | Vulkan-capable GPU and driver (GPUI uses Vulkan through Blade) |
-| Rust | Stable, 1.88 or newer |
+| Component | Linux | Windows |
+| --- | --- | --- |
+| OS | Linux with X11 or XWayland | 64-bit Windows 10 (1809+) or Windows 11 |
+| Web engine | `webkit2gtk-4.1` **>= 2.46.1** (older versions warn at startup and can hang WhatsApp's QR login) | WebView2 Runtime (Evergreen; preinstalled on Windows 10/11, otherwise install the Microsoft Evergreen Bootstrapper) |
+| Desktop toolkit | GTK 3 | Win32 / GPUI |
+| GPU | Vulkan-capable GPU and driver (GPUI uses Vulkan through Blade) | Direct3D-capable GPU and driver (GPUI Windows backend) |
+| Rust | Stable, 1.92 or newer | Stable, 1.92 or newer |
 
-The tray requires a StatusNotifier host. Native notifications require a notification daemon. Voice and video calls, as well as voice-note recording, depend on WebKitGTK's WebRTC and portal support; see [Voice and video calls](#voice-and-video-calls) below for the automatic launcher and its requirements.
+On Linux, the tray requires a StatusNotifier host and native notifications require a notification daemon. On Windows, the tray uses the Win32 notification area and notifications use Windows toast notifications (best effort; see [Limitations](#limitations)). Voice and video calls, as well as voice-note recording, depend on WebKitGTK's WebRTC and portal support on Linux; see [Voice and video calls](#voice-and-video-calls) below for the automatic launcher and its requirements. On Windows, calls use WebView2's WebRTC implementation and may prompt through Windows instead of the Linux portal path.
+
+Sound sticker conversion uses `ffmpeg` when available in `PATH` (the browser WebCodecs fallback applies the same edits when no host converter is available); installing ffmpeg is recommended on both platforms.
 
 Spell checking additionally requires hunspell dictionaries for the languages you select, for example `hunspell-es` and `hunspell-en-us` on Debian-based distributions. WebKitGTK silently skips a language with no installed dictionary.
 
@@ -155,6 +157,17 @@ For a faster development loop:
 cargo run
 ```
 
+On Windows, install the MSVC Rust toolchain and Visual Studio Build Tools, then build from a Developer PowerShell or with the toolchain available:
+
+```powershell
+git clone https://github.com/artur282/oxidezap.git
+cd oxidezap
+cargo build --release
+.\target\release\oxidezap.exe
+```
+
+The Windows build produces `target\release\oxidezap.exe` and requires the WebView2 Runtime at run time. Cross-checking the Windows target from Linux is also possible with `cargo check --target x86_64-pc-windows-gnu` after installing that rustup target.
+
 ## Install
 
 The installer is user-local and does not require root. Release tags also publish [Flatpak](#flatpak) and [AppImage](#appimage) bundles; `install.sh` remains the recommended path for development and for a native, un-sandboxed install.
@@ -205,6 +218,10 @@ The packaged desktop entry uses `Exec=oxidezap %U` and registers `whatsapp://` p
 xdg-mime default io.github.artur282.OxideZap.desktop x-scheme-handler/whatsapp
 update-desktop-database ~/.local/share/applications
 ```
+
+### Windows
+
+Each release publishes `oxidezap-vVERSION-x86_64-windows.zip`. Download the zip, extract it, and run `oxidezap.exe` (or keep the extracted folder anywhere you like). The app uses the system WebView2 Runtime and stores its data under `%APPDATA%\oxidezap\` and `%LOCALAPPDATA%\oxidezap\`. Launch at login writes a per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry. Automatic updates replace `oxidezap.exe` in place using the same signed checksum manifest as the Linux builds. Keep `ffmpeg.exe` on `PATH` if you want the host sound sticker converter; without it, the WebCodecs browser fallback is used.
 
 ### Flatpak
 
@@ -297,6 +314,8 @@ chmod +x oxidezap-v1.1.0-x86_64.AppImage
 | List accounts | `oxidezap --list-accounts` |
 | Print download folders | `oxidezap --print-download-dirs` |
 | Open a chat link | `oxidezap "whatsapp://send?phone=..."` |
+
+Global show/hide and boss-key shortcuts use X11 `XGrabKey` on Linux and Win32 `RegisterHotKey` on Windows. On Windows, use `oxidezap.exe` in place of `oxidezap` in the CLI examples below.
 
 ### First-run guide
 
@@ -402,19 +421,25 @@ Per-account appearance is stored under each account in `settings.json` as `appea
 
 ## Configuration
 
-| Path | Purpose |
-| --- | --- |
-| `~/.config/oxidezap/settings.json` | Accounts (including per-account theme and zoom overrides), appearance (including experimental CSS), notifications, downloads, network, general, and security settings |
-| `~/.config/oxidezap/backups/` | Dated settings backups written before an import or reset (`0600` files in a `0700` directory) |
-| `~/.local/share/oxidezap/accounts/<uuid>/` | Per-account WebKit data (`data/`) and cache (`cache/`) |
-| `~/.cache/oxidezap/` | Runtime assets such as the tray icon |
-| `~/.config/autostart/oxidezap.desktop` | Autostart entry, created when launch at login is enabled |
-| `$XDG_RUNTIME_DIR/oxidezap-<uid>.sock` | Single-instance socket |
-| `~/Downloads` | Default download directory |
-| `~/.config/oxidezap/downloads.json` | Bounded download history (newest 500 records, `0600`) |
-| `~/.config/oxidezap/logs/oxidezap.log` | Application log (`0600`; rotated at 4 MiB, one previous file kept) |
+| Path | Platform | Purpose |
+| --- | --- | --- |
+| `~/.config/oxidezap/settings.json` | Linux | Accounts (including per-account theme and zoom overrides), appearance (including experimental CSS), notifications, downloads, network, general, and security settings |
+| `%APPDATA%\oxidezap\settings.json` | Windows | Same settings file on Windows (`%APPDATA%` is the roaming application data directory) |
+| `~/.config/oxidezap/backups/` | Linux | Dated settings backups written before an import or reset (`0600` files in a `0700` directory) |
+| `%APPDATA%\oxidezap\backups\` | Windows | Settings backups on Windows |
+| `~/.local/share/oxidezap/accounts/<uuid>/` | Linux | Per-account WebKit data (`data/`) and cache (`cache/`) |
+| `%LOCALAPPDATA%\oxidezap\accounts\<uuid>\` | Windows | Per-account WebView2 data (`data/`) and cache directory (`cache/`; WebView2 keeps its profile inside `data/`) |
+| `~/.cache/oxidezap/` | Linux | Runtime assets such as the tray icon |
+| `%LOCALAPPDATA%\oxidezap\` | Windows | Runtime assets, instance socket and lock file, and application data root |
+| `~/.config/autostart/oxidezap.desktop` | Linux | Autostart entry, created when launch at login is enabled |
+| `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | Windows | Autostart value `OxideZap`, created when launch at login is enabled |
+| `$XDG_RUNTIME_DIR/oxidezap-<uid>.sock` | Linux | Single-instance socket |
+| `%LOCALAPPDATA%\oxidezap\instance.sock` | Windows | Single-instance AF_UNIX socket and `instance.lock` |
+| `~/Downloads` / `%USERPROFILE%\Downloads` | Both | Default download directory |
+| `~/.config/oxidezap/downloads.json` / `%APPDATA%\oxidezap\downloads.json` | Both | Bounded download history (newest 500 records, `0600`) |
+| `~/.config/oxidezap/logs/oxidezap.log` / `%APPDATA%\oxidezap\logs\oxidezap.log` | Both | Application log (rotated at 4 MiB, one previous file kept) |
 
-OxideZap follows `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, and `XDG_RUNTIME_DIR` when they are set. Removing an account from Settings also removes its WebKit profile directory.
+On Linux, OxideZap follows `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, and `XDG_RUNTIME_DIR` when they are set. On Windows it uses `%APPDATA%` for roaming configuration and `%LOCALAPPDATA%` for local data. Removing an account from Settings also removes its webview profile directory.
 
 ### Account identity
 
@@ -439,8 +464,8 @@ Every action first closes the account's `WebKitWebView` on the GTK thread, delet
 
 Settings -> About -> **Diagnostics** builds a local report that can be previewed, copied to the clipboard, or saved as a `.txt` file:
 
-- OxideZap, GTK, and WebKitGTK versions; distribution, kernel, architecture, CPU model and thread count, and total RAM.
-- Session type (X11, Wayland, or unknown), desktop environment, whether `DISPLAY` and `WAYLAND_DISPLAY` are set, the requested `GDK_BACKEND`, and the names (never the values) of `WEBKIT_*` environment variables.
+- OxideZap plus platform details: on Linux the GTK and WebKitGTK versions, distribution, kernel, architecture, CPU model and thread count, and total RAM; on Windows the Windows product/build, architecture, CPU, memory, and WebView2 Runtime version.
+- Session details: on Linux the session type (X11, Wayland, or unknown), desktop environment, whether `DISPLAY` and `WAYLAND_DISPLAY` are set, the requested `GDK_BACKEND`, and the names (never the values) of `WEBKIT_*` environment variables; on Windows the session name and relevant environment flags.
 - The number of configured accounts and whether an active account is selected. Account names and ids are never included.
 - Settings states such as theme, zoom, notification and DND modes, tray and startup behavior, spell checking, the app lock (enabled or disabled only), the proxy mode and redacted endpoint, low-memory mode, download layout, and the last storage cleanup. Secrets are never included: no proxy username or password, no app-lock hash, and no experimental CSS.
 - Runtime aggregate counts: loaded, suspended, and restoring WebKit views; connection states; crash-recovery attempts; active downloads; and whether the app is locked.
@@ -533,13 +558,13 @@ The native shell exposes AccessKit/AT-SPI semantics to screen readers: shared co
 
 ### Network and proxy
 
-Settings -> Network controls how the WebKit data manager for each account reaches the internet:
+Settings -> Network controls how the webview for each account reaches the internet:
 
-- **System proxy** (default) delegates to the desktop proxy configuration through WebKitGTK.
+- **System proxy** (default) delegates to the desktop proxy configuration through WebKitGTK on Linux and through Windows/WebView2 settings on Windows.
 - **No proxy** forces direct connections.
 - **Manual proxy** takes a protocol (HTTP, HTTPS, or SOCKS), host, port, and optional username and password.
 
-The proxy is applied when an account's `WebKitWebsiteDataManager` is created. Changing it also updates open accounts through `webkit_website_data_manager_set_network_proxy_settings`, but connections that were already established keep their route; **reopen the account** if WhatsApp Web does not pick up the new proxy. The **Test connection** button resolves the current mode and probes `web.whatsapp.com:443` on a background thread, so it never blocks the interface. HTTP and SOCKS5 proxies are tested end to end, including authentication; an HTTPS proxy is checked for reachability before its TLS handshake. Failures report the proxy response or network error.
+On Linux the proxy is applied when an account's `WebKitWebsiteDataManager` is created. Changing it also updates open accounts through `webkit_website_data_manager_set_network_proxy_settings`, but connections that were already established keep their route; **reopen the account** if WhatsApp Web does not pick up the new proxy. On Windows the proxy is applied when an account's WebView2 `WebView` is created, so **reopen the account** after changing it; manual proxy usernames and passwords are not forwarded to WebView2 (use system proxy authentication or a passwordless proxy). The **Test connection** button resolves the current mode and probes `web.whatsapp.com:443` on a background thread, so it never blocks the interface. HTTP and SOCKS5 proxies are tested end to end, including authentication; an HTTPS proxy is checked for reachability before its TLS handshake. Failures report the proxy response or network error.
 
 The manual proxy password is stored in the **desktop Secret Service keyring**. It is never serialized into `settings.json`, automatic settings backups, or exports; only the endpoint and username remain in `settings.json`, which is created with `0600` permissions inside a `0700` directory. Legacy files containing a plaintext password are migrated on startup and rewritten without the secret. If no keyring service is available, applying a proxy password fails with an error instead of falling back to plaintext; a proxy without a password still works. Credentials are never written to logs, and exports and imports remove both the username and password.
 
@@ -588,8 +613,9 @@ GPUI window (taskbar entry)
 - **GPUI Fast 0.1.15** owns the native shell, retained-mode views, settings window, lock window, tray, notifications, global shortcut, and the main event loop.
 - **WebKitGTK** owns the WhatsApp Web page on a dedicated thread with its own GLib loop.
 - **Window composition is the default.** GTK embeds WebKit in an X11 container parented to the composition surface, so the surface bounds drive the layout with no titlebar arithmetic and no periodic geometry sync. The container is created on its own X connection, which must outlive the embedded GTK window. If the container or the GDK embedding fails for an account, that account falls back to a borderless transient overlay (`WM_TRANSIENT_FOR`) with `skip_taskbar`, `skip_pager`, a 4 px inset, and a 100 ms geometry sync. `OXIDEZAP_COMPOSITION=0` forces the overlay for debugging. See issue #38.
-- **Accounts are isolated** with separate `WebKitWebsiteDataManager` data and cache directories.
-- On a Wayland session the application runs through **XWayland**, because embedding a foreign GTK surface into a Wayland client is not portable. Native Wayland support is on the roadmap.
+- **Accounts are isolated** with separate `WebKitWebsiteDataManager` data and cache directories on Linux and separate WebView2 user-data directories on Windows.
+- On Linux with a Wayland session the application runs through **XWayland**, because embedding a foreign GTK surface into a Wayland client is not portable. Native Wayland support is on the roadmap.
+- **Windows uses the same command/event protocol with wry and WebView2.** A dedicated `oxidezap-webview` thread owns a Win32 message loop; each account gets a child container window parented to the GPUI account window below the custom titlebar, and a wry `WebView` (WebView2) is built as a child of that container. The injected connection and sound-sticker scripts, notification shim, sound-sticker conversion jobs, download layout, navigation policy, and storage cleanup reuse the shared modules. Tray integration uses `tray-icon`/`muda`, global shortcuts use `RegisterHotKey`, toasts use Windows notifications with the `OxideZap.Desktop` AUMID, autostart uses the per-user Run key, and session lock/power events use `WTSRegisterSessionNotification` and `WM_POWERBROADCAST`.
 
 The two threads communicate over channels. The GPUI side sends commands such as create, show, hide, suspend, load, zoom, reload, and quit; the WebKit side reports ready state, load state, titles (from which unread counts are derived), notifications, downloads, media capture state, external links, close requests from the window manager, and crashes. Media actions reuse this loop: the injected menu sends a validated `begin`/`chunk`/`end` sequence, the GTK thread writes the bytes through the download layout, and the path appears in the Download Center. When the media menu is disabled, its message handler stays registered but the injected script stops opening the menu.
 
@@ -605,7 +631,7 @@ Storage cleanup uses the same channel protocol. The GPUI side asks the GTK threa
 - **Settings exports contain no secrets.** Exported files omit the app-lock password hash and every piece of WebKit session data. They also reset active DND state (timed countdown, indefinite manual mode, and one-period override) while keeping the quiet-hours schedule. Automatic backups do contain the full settings, including the hash, so they are written to a `0700` directory as `0600` files.
 - **Crash reports are local and scrubbed.** A panic hook writes a bounded report with the version, panic location, and scrubbed message to `~/.config/oxidezap/logs/crash.log` (`0600`). It is never uploaded automatically.
 - **The diagnostics report is scrubbed and local.** It summarizes versions, system details, settings states, and recent warnings without chats, account names or ids, cookies, tokens, proxy credentials, the app-lock hash, or full home paths. Nothing is uploaded; the report only reaches the clipboard or a file the user chooses.
-- **WebKit permissions are scoped to WhatsApp.** Only `whatsapp.com`, `wa.me`, `chat.whatsapp.com`, and WhatsApp's `whatsapp.net` utility pages may request permissions. Camera and microphone access always shows a native confirmation dialog; notifications are allowed only when the Settings notification toggle is on; every other permission type and origin is denied.
+- **Webview permissions are scoped to WhatsApp.** Only `whatsapp.com`, `wa.me`, `chat.whatsapp.com`, and WhatsApp's `whatsapp.net` utility pages may request permissions. On Linux, camera and microphone access always shows a native confirmation dialog; notifications are allowed only when the Settings notification toggle is on; every other permission type and origin is denied. On Windows, WebView2 allows camera, microphone, notifications, clipboard read, automatic downloads, and autoplay for trusted WhatsApp pages without a per-request native dialog (a wry limitation), while every other origin and permission type is denied; the injected notification shim still sends message notifications through the app's DND and privacy policy.
 - **Media actions do not bypass WhatsApp's protections.** The menu is only reachable from an explicit right-click on media the signed-in page already decrypted and displayed. Every transfer is revalidated in Rust: the URL must be a `blob:` URL whose inner origin is WhatsApp, a media `data:` URL, or a WhatsApp host; view-once transfers are rejected; only images may be copied; and the action is size-capped. OxideZap does not intercept network traffic, decrypt media itself, extract view-once content, or add hidden download controls for restricted content. Saving still depends on WhatsApp exposing the decrypted bytes to the page, and the menu never scans chats in the background. As with any unofficial client, you remain responsible for complying with WhatsApp's terms and with the rights of the people who sent the media; the menu saves only content you can already view and does not grant access to anything else.
 - The optional app lock hashes the password with **Argon2id** and verifies it locally. The lock protects access to the running UI; it does not encrypt the WebKit profile on disk.
 - **Locking does not destroy state.** Account windows and the WebKitGTK view are hidden, not closed; the WhatsApp session, loaded chats, and unsent drafts remain in memory and return after unlocking. Low-memory suspension also waits while the app is locked. While locked, only the lock window is visible: account windows are unmapped and the settings window is closed.
@@ -645,7 +671,10 @@ Storage cleanup uses the same channel protocol. The GPUI side asks the GTK threa
 - **The AppImage is not self-contained.** It bundles OxideZap but requires the host's GTK 3 and WebKitGTK 4.1 >= 2.46.1; see [AppImage](#appimage).
 - **Flatpak sandboxing changes desktop integration.** Tray, notifications, autostart, and audio are subject to the limitations documented under [Flatpak](#flatpak).
 - **Screen-reader support uses Linux AT-SPI.** Native controls are exposed through GPUI Fast's AccessKit/AT-SPI bridge, which requires a running desktop accessibility bus; desktops without one expose no native semantic tree. The WhatsApp Web content keeps WebKit's own accessibility tree. Settings -> Accessibility adds high contrast, a 100/115/130% native text scale, and Reduce motion; the text scale covers Settings, the lock screen, and native text in account windows, while icons, spacing, text-field contents, the command palette, and other native windows keep fixed sizes.
-- **Linux only.** There are no macOS or Windows builds.
+- **Platform support is Linux (X11/XWayland) and 64-bit Windows 10/11.** macOS is not supported. The Linux build is the primary, live-tested platform; Windows CI builds the binary, but the automated GUI smoke test and Xvfb integration tests run on Linux only, so Windows runtime behavior should be verified on a real Windows desktop.
+- **Windows feature gaps and differences.** The experimental right-click media action menu is not injected on Windows yet. Composer spell checking uses WebView2's built-in behavior rather than the WebKitGTK/hunspell setting. WebView2 permissions for camera, microphone, notifications, clipboard read, automatic downloads, and autoplay are auto-allowed for trusted WhatsApp pages without a native confirmation dialog. Downloads are tracked in the Download Center, but WebView2 does not expose per-download progress through wry, an active transfer cannot be truly cancelled through the bridge (the pending entry is removed), and failed downloads cannot be retried from the center. Manual proxy credentials are not passed to WebView2; proxy changes take effect after reopening the account. The taskbar notification badge is a no-op on Windows (the tray icon badge still works). WebView2 stores its cache inside each account's `data/` profile, so **Clear cache** deletes the separate `cache/` directory while **Sign out** resets the profile; use **Delete account data** to remove everything. Windows notifications are best effort through the registered AUMID and depend on the WebView2/Windows notification policy; some service-worker notifications may be delivered by WebView2 directly. Host sound sticker conversion requires `ffmpeg` in `PATH`; otherwise the browser WebCodecs fallback is used. The Windows port is x86_64 only.
+- **Windows automatic crash recovery and media-capture suspension guards are limited.** WebView2 load failures rely on the injected connection script and the native 30 s load timeout rather than dedicated crash signals, and low-memory suspension cannot observe an active WebRTC call or recording on Windows; disable low-memory mode if you need to keep calls alive. The WebKit memory pressure limit is Linux-only.
+- **Windows single-instance IPC uses AF_UNIX sockets** (`%LOCALAPPDATA%\oxidezap\instance.sock`), which requires Windows 10 1803 or newer; the lock file uses exclusive sharing.
 
 ## Development
 
