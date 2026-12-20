@@ -18,14 +18,90 @@
   const MAX_AUDIO_BYTES = 1000000;
   const MAX_FRAMES = 180;
 
-  const report = (level, event, data) => {
+  const PRESETS = {
+    high: { label: 'High', side: 512, fps: 15, quality: 78 },
+    balanced: { label: 'Balanced', side: 512, fps: 12, quality: 62 },
+    compact: { label: 'Compact', side: 384, fps: 10, quality: 50 },
+  };
+
+  const clamp = (value, low, high) => {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return low;
+    return Math.min(high, Math.max(low, number));
+  };
+
+  const fmtTime = (seconds) => {
+    const safe = Math.max(0, Number(seconds) || 0);
+    const minutes = Math.floor(safe / 60);
+    const rest = safe - minutes * 60;
+    return minutes + ':' + rest.toFixed(1).padStart(4, '0');
+  };
+
+  // Square crop shared by the editor preview and the ffmpeg filter. zoom 1
+  // uses the largest square; zoom 2 halves it. cropX/cropY choose where the
+  // square sits inside the free space (0 = left/top, 1 = right/bottom).
+  const cropGeometry = (width, height, zoom, cropX, cropY) => {
+    const w = Math.max(0, Number(width) || 0);
+    const h = Math.max(0, Number(height) || 0);
+    const size = Math.min(w, h) / clamp(zoom, 1, 4);
+    return {
+      x: (w - size) * clamp(cropX, 0, 1),
+      y: (h - size) * clamp(cropY, 0, 1),
+      size,
+    };
+  };
+
+  const valueInRange = (value, fallback, low, high) => {
+    const number = Number(value);
+    if (value === undefined || value === null || value === '' || !Number.isFinite(number)) return fallback;
+    return Math.min(high, Math.max(low, number));
+  };
+
+  const normalizeEditRequest = (request) => {
+    const input = request || {};
+    const preset = PRESETS[input.preset] || PRESETS.balanced;
+    const crop = input.crop || {};
+    return {
+      start: valueInRange(input.start, 0, 0, 3600),
+      duration: valueInRange(input.duration, 10, 0.3, 60),
+      cropX: valueInRange(input.cropX !== undefined ? input.cropX : crop.x, 0.5, 0, 1),
+      cropY: valueInRange(input.cropY !== undefined ? input.cropY : crop.y, 0.5, 0, 1),
+      zoom: valueInRange(input.zoom !== undefined ? input.zoom : crop.zoom, 1, 1, 4),
+      audioStart: valueInRange(input.audioStart, 0, 0, 3600),
+      volume: valueInRange(input.volume, 1, 0, 2),
+      mute: Boolean(input.mute),
+      side: Math.round(valueInRange(input.side !== undefined ? input.side : preset.side, preset.side, 128, 512)),
+      fps: Math.round(valueInRange(input.fps !== undefined ? input.fps : preset.fps, preset.fps, 1, 30)),
+      quality: Math.round(valueInRange(input.quality !== undefined ? input.quality : preset.quality, preset.quality, 1, 100)),
+    };
+  };
+
+  const postHandler = (name, payload) => {
+    const text = JSON.stringify(payload);
     try {
-      window.webkit.messageHandlers.oxidezapSoundSticker.postMessage(
-        JSON.stringify({ kind: 'report', level, event, data: data || null })
-      );
-    } catch (_error) {
-      // No host handler during standalone tests.
-    }
+      const handlers = window.webkit && window.webkit.messageHandlers;
+      if (handlers && handlers[name]) {
+        handlers[name].postMessage(text);
+        return true;
+      }
+    } catch (_error) { /* fall through to the IPC bridge */ }
+    try {
+      if (window.ipc) {
+        window.ipc.postMessage(JSON.stringify({ handler: name, message: text }));
+        return true;
+      }
+    } catch (_error) { /* no host during standalone tests */ }
+    return false;
+  };
+
+  const hasRustStickerHost = () => {
+    const handlers = window.webkit && window.webkit.messageHandlers;
+    if (handlers && handlers.oxidezapSoundSticker) return true;
+    return Boolean(window.__oxidezapHost && window.__oxidezapHost.rustSticker && window.ipc);
+  };
+
+  const report = (level, event, data) => {
+    postHandler('oxidezapSoundSticker', { kind: 'report', level, event, data: data || null });
     if (typeof API.onStatus === 'function') API.onStatus(level, event, data);
   };
 
@@ -145,9 +221,24 @@
     return riff(concat(parts));
   };
 
-  const encodeFrame = async (source, canvas, context, quality) => {
+  const sourceSize = (source) => ({
+    width: source.videoWidth || source.displayWidth || source.naturalWidth || source.width || 0,
+    height: source.videoHeight || source.displayHeight || source.naturalHeight || source.height || 0,
+  });
+
+  const drawCropped = (context, source, canvas, crop) => {
+    const size = sourceSize(source);
     context.clearRect(0, 0, canvas.width, canvas.height);
-    context.drawImage(source, 0, 0, canvas.width, canvas.height);
+    if (size.width <= 0 || size.height <= 0) return false;
+    const rect = crop
+      ? cropGeometry(size.width, size.height, crop.zoom, crop.x, crop.y)
+      : { x: 0, y: 0, size: Math.min(size.width, size.height) };
+    context.drawImage(source, rect.x, rect.y, rect.size, rect.size, 0, 0, canvas.width, canvas.height);
+    return true;
+  };
+
+  const encodeFrame = async (source, canvas, context, quality, crop) => {
+    if (!drawCropped(context, source, canvas, crop)) throw new Error('Cannot read the visual frame');
     const blob = await canvas.convertToBlob({ type: 'image/webp', quality });
     if (blob.type !== 'image/webp') throw new Error('WebKit cannot encode WebP');
     const payload = webpChunks(new Uint8Array(await blob.arrayBuffer()))
@@ -239,17 +330,18 @@
     const count = Math.min(MAX_FRAMES, Math.max(1, Math.round(options.duration * options.fps)));
     const stepMs = durationMs / count;
     const encoder = await createFrameEncoder(options.side, options.fps);
-    const canvas = encoder ? null : new OffscreenCanvas(options.side, options.side);
-    const context = encoder ? null : canvas.getContext('2d');
+    const canvas = new OffscreenCanvas(options.side, options.side);
+    const context = canvas.getContext('2d');
     const frames = [];
     const durations = [];
 
     const addFrame = async (source) => {
       if (encoder) {
-        await encoder.encode(source);
+        if (!drawCropped(context, source, canvas, options.crop)) throw new Error('Cannot read the visual frame');
+        await encoder.encode(canvas);
         durations.push(Math.round(stepMs));
       } else {
-        frames.push({ ...await encodeFrame(source, canvas, context, options.quality), durationMs: Math.round(stepMs) });
+        frames.push({ ...await encodeFrame(source, canvas, context, options.quality, options.crop), durationMs: Math.round(stepMs) });
       }
     };
     const finish = () => {
@@ -298,10 +390,11 @@
               try {
                 const frame = await decoder.decode();
                 if (encoder) {
-                  await encoder.encode(frame.image);
+                  if (!drawCropped(context, frame.image, canvas, options.crop)) throw new Error('Cannot read the visual frame');
+                  await encoder.encode(canvas);
                   durations.push(Math.round(stepMs));
                 } else {
-                  lastEncoded = await encodeFrame(frame.image, canvas, context, options.quality);
+                  lastEncoded = await encodeFrame(frame.image, canvas, context, options.quality, options.crop);
                   frames.push({ ...lastEncoded, durationMs: Math.round(stepMs) });
                 }
                 frame.image.close();
@@ -321,10 +414,11 @@
 
     const bitmap = await createImageBitmap(blob);
     if (encoder) {
-      await encoder.encode(bitmap);
+      if (!drawCropped(context, bitmap, canvas, options.crop)) throw new Error('Cannot read the visual frame');
+      await encoder.encode(canvas);
       durations.push(durationMs);
     } else {
-      frames.push({ ...await encodeFrame(bitmap, canvas, context, options.quality), durationMs });
+      frames.push({ ...await encodeFrame(bitmap, canvas, context, options.quality, options.crop), durationMs });
     }
     bitmap.close();
     return finish();
@@ -345,6 +439,26 @@
     source.connect(resampled.destination);
     source.start();
     return resampled.startRendering();
+  };
+
+  // Applies audio start offset, volume and trim to a decoded mono buffer for
+  // the browser-only fallback path. Returns an AudioBuffer of `seconds`.
+  const editAudioBuffer = (buffer, edit, seconds) => {
+    const context = new OfflineAudioContext(1, 1, SAMPLE_RATE);
+    const length = Math.max(1, Math.round(clamp(seconds, 0.3, 60) * SAMPLE_RATE));
+    const output = context.createBuffer(1, length, SAMPLE_RATE);
+    const channel = output.getChannelData(0);
+    if (!edit.mute && buffer) {
+      const input = buffer.getChannelData(0);
+      const offset = Math.round(clamp(edit.audioStart, 0, 3600) * SAMPLE_RATE);
+      const gain = clamp(edit.volume, 0, 2);
+      for (let index = 0; index < length; index += 1) {
+        const sourceIndex = offset + index;
+        if (sourceIndex >= input.length) break;
+        channel[index] = Math.min(1, Math.max(-1, input[sourceIndex] * gain));
+      }
+    }
+    return output;
   };
 
   const CRC_TABLE = (() => {
@@ -600,7 +714,8 @@
   // Exposed for the Node-based format tests; not used by the page itself.
   API._internals = {
     buildAnimatedWebp, exifFor, oggOpus, oggPage, oggCrc, bytesToBase64,
-    concat, chunk, webpChunks, riff,
+    concat, chunk, webpChunks, riff, clamp, cropGeometry, normalizeEditRequest,
+    fmtTime, PRESETS,
   };
 
   API.capabilities = () => ({
@@ -639,10 +754,10 @@
   };
 
   const postToHost = (payload) => {
-    window.webkit.messageHandlers.oxidezapSoundSticker.postMessage(JSON.stringify(payload));
+    postHandler('oxidezapSoundSticker', payload);
   };
 
-  const convertViaRust = async (request, seconds) => {
+  const convertViaRust = async (request, seconds, edit) => {
     const id = crypto.randomUUID();
     const result = new Promise((resolve, reject) => {
       pendingConversions.set(id, resolve);
@@ -660,6 +775,16 @@
       seconds,
       pack: request.pack || '',
       author: request.author || '',
+      start: edit.start,
+      cropX: edit.cropX,
+      cropY: edit.cropY,
+      zoom: edit.zoom,
+      audioStart: edit.audioStart,
+      volume: edit.volume,
+      mute: edit.mute,
+      side: edit.side,
+      fps: edit.fps,
+      quality: edit.quality,
     });
     const sendBytes = async (field, blob) => {
       const encoded = bytesToBase64(new Uint8Array(await blob.arrayBuffer()));
@@ -704,37 +829,49 @@
 
   API.run = async (request) => {
     try {
+      const edit = normalizeEditRequest(request);
       const visualBlob = request.visual;
-      const audioBlob = request.audio || visualBlob;
       if (!(visualBlob instanceof Blob)) throw new Error('A visual file is required');
       report('info', 'start', { bytes: visualBlob.size });
-      const seconds = Math.max(0.3, Math.min(60, Number(request.duration) || 10));
+      const seconds = edit.duration;
       const direct = /\.webp$/i.test(request.visualName || '')
         && /\.(ogg|opus)$/i.test(request.audioName || '');
       let webpBytes;
       let oggBytes;
       let audioMime = 'audio/ogg; codecs=opus';
-      let audioSeconds = seconds;
+      const audioSeconds = seconds;
       if (direct) {
         webpBytes = new Uint8Array(await visualBlob.arrayBuffer());
-        oggBytes = new Uint8Array(await audioBlob.arrayBuffer());
+        oggBytes = new Uint8Array(await (request.audio || visualBlob).arrayBuffer());
         audioMime = /\.(m4a|mp4|aac)$/i.test(request.audioName || '')
           ? 'audio/m4a' : 'audio/ogg; codecs=opus';
-      } else if (window.webkit && window.webkit.messageHandlers
-        && window.webkit.messageHandlers.oxidezapSoundSticker) {
-        const converted = await convertViaRust(request, seconds);
+      } else if (hasRustStickerHost()) {
+        const converted = await convertViaRust(request, seconds, edit);
         webpBytes = base64ToBytes(converted.webp);
         oggBytes = base64ToBytes(converted.ogg);
         audioMime = converted.mime || audioMime;
-        audioSeconds = converted.seconds || seconds;
       } else {
-        const audioBuffer = await decodeAudio(audioBlob, SAMPLE_RATE, 1);
-        oggBytes = await encodeOpus(audioBuffer);
-        audioMime = 'audio/ogg; codecs=opus';
-        for (const candidate of request.sizes || [{ side: 512, fps: 15, quality: 0.72 }]) {
+        let audioBuffer = null;
+        try {
+          audioBuffer = await decodeAudio(request.audio || visualBlob, SAMPLE_RATE, 1);
+        } catch (error) {
+          if (request.audio) throw error;
+          report('warn', 'audio-decode', { message: String(error && error.message || error) });
+          audioBuffer = null;
+        }
+        const edited = editAudioBuffer(audioBuffer, edit, seconds);
+        oggBytes = await encodeOpus(edited);
+        const candidates = [
+          { side: edit.side, fps: edit.fps, quality: edit.quality / 100 },
+          { side: 512, fps: 12, quality: 0.62 },
+          { side: 384, fps: 10, quality: 0.55 },
+          { side: 256, fps: 10, quality: 0.45 },
+        ];
+        for (const candidate of candidates) {
           const frames = await captureFrames(visualBlob, visualBlob.type, {
             side: candidate.side, fps: candidate.fps, quality: candidate.quality,
-            start: Number(request.start) || 0, duration: Math.min(seconds, audioBuffer.duration),
+            start: edit.start, duration: seconds,
+            crop: { zoom: edit.zoom, x: edit.cropX, y: edit.cropY },
           }, (done, total) => report('info', 'frames', { done, total }));
           if (!frames.length) throw new Error('No frames could be extracted');
           const metadata = await stickerMetadata(request.pack, request.author,
@@ -743,7 +880,9 @@
           if (webpBytes.length <= MAX_STICKER_BYTES) break;
           webpBytes = null;
         }
-        if (!webpBytes) throw new Error('The animation does not fit in 1 MB');
+        if (!webpBytes) {
+          throw new Error('The animation does not fit in 1 MB. Try a shorter duration or a smaller zoom.');
+        }
       }
       if (oggBytes.length > MAX_AUDIO_BYTES) throw new Error('The audio is too large for a sound sticker');
       const prepared = await prepareWebp(webpBytes, oggBytes, request.pack, request.author);
@@ -778,18 +917,49 @@
         width: 46px; height: 46px; border: 0; border-radius: 50%; background: #6740d6; color: #fff;
         font-size: 22px; cursor: pointer; box-shadow: 0 4px 16px rgba(0,0,0,.3); }
       #oxidezap-sound-sticker-panel { position: fixed; right: 18px; bottom: 140px; z-index: 2147483001;
-        width: 320px; max-height: 70vh; overflow: auto; padding: 16px; border-radius: 12px;
+        width: 380px; max-height: calc(100vh - 168px); overflow: auto; padding: 16px; border-radius: 12px;
         background: #202c33; color: #e9edef; box-shadow: 0 8px 32px rgba(0,0,0,.45);
-        font: 13px/1.4 system-ui, sans-serif; }
-      #oxidezap-sound-sticker-panel label { display: block; margin: 10px 0 4px; color: #8696a0; }
-      #oxidezap-sound-sticker-panel input[type=text], #oxidezap-sound-sticker-panel input[type=number] {
+        font: 13px/1.4 system-ui, sans-serif; box-sizing: border-box; }
+      #oxidezap-sound-sticker-panel * { box-sizing: border-box; }
+      .oz-title-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+      .oz-title-row strong { font-size: 15px; }
+      .oz-close { border: 0; background: transparent; color: #8696a0; font-size: 20px; line-height: 1;
+        cursor: pointer; padding: 0 4px; }
+      .oz-close:hover { color: #e9edef; }
+      .oz-field { margin: 10px 0 0; }
+      .oz-label { display: block; margin-bottom: 4px; color: #8696a0; font-size: 12px; }
+      #oxidezap-sound-sticker-panel input[type=text], #oxidezap-sound-sticker-panel input[type=number],
+      #oxidezap-sound-sticker-panel input[type=file], #oxidezap-sound-sticker-panel select {
         width: 100%; padding: 6px 8px; border: 1px solid #3b4a54; border-radius: 6px;
-        background: #111b21; color: #e9edef; }
+        background: #111b21; color: #e9edef; font: inherit; }
+      #oxidezap-sound-sticker-panel input[type=range] { flex: 1; accent-color: #00a884; min-width: 0; }
+      .oz-slider-row { display: flex; align-items: center; gap: 8px; }
+      .oz-value { min-width: 58px; text-align: right; color: #8696a0; font-variant-numeric: tabular-nums; font-size: 12px; }
+      .oz-preview-host { position: relative; width: 100%; margin-top: 8px; border-radius: 10px;
+        overflow: hidden; background: #111b21; border: 1px solid #3b4a54; }
+      #oxidezap-preview-canvas { display: block; width: 100%; aspect-ratio: 1 / 1; touch-action: none;
+        cursor: grab; background: #111b21; }
+      #oxidezap-preview-canvas:active { cursor: grabbing; }
+      .oz-preview-hint { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+        padding: 24px; text-align: center; color: #8696a0; pointer-events: none; }
+      .oz-preview-hint[hidden] { display: none; }
+      .oz-preview-badge { position: absolute; left: 8px; bottom: 8px; padding: 2px 7px; border-radius: 10px;
+        background: rgba(11,20,26,.75); color: #e9edef; font-size: 11px; font-variant-numeric: tabular-nums;
+        pointer-events: none; }
+      .oz-hidden-media { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none;
+        overflow: hidden; left: 0; top: 0; }
+      .oz-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+      .oz-row .oz-secondary { flex: 1; }
+      .oz-secondary { padding: 6px 10px; border: 1px solid #3b4a54; border-radius: 6px;
+        background: transparent; color: #e9edef; cursor: pointer; font: inherit; }
+      .oz-secondary:hover { border-color: #8696a0; }
+      .oz-secondary:disabled { opacity: .5; cursor: default; }
+      .oz-hint { margin-top: 4px; color: #8696a0; font-size: 11px; }
       #oxidezap-sound-sticker-panel button.create { width: 100%; margin-top: 14px; padding: 9px;
         border: 0; border-radius: 18px; background: #00a884; color: #fff; font-weight: 600; cursor: pointer; }
       #oxidezap-sound-sticker-panel button.create:disabled { opacity: .5; cursor: default; }
-      #oxidezap-sound-sticker-panel button.clear { margin-top: 6px; padding: 4px 10px;
-        border: 1px solid #3b4a54; border-radius: 6px; background: transparent;
+      #oxidezap-sound-sticker-panel button.clear { flex: 1; padding: 8px 10px;
+        border: 1px solid #3b4a54; border-radius: 18px; background: transparent;
         color: #8696a0; cursor: pointer; }
       #oxidezap-sound-sticker-panel button.clear:hover { color: #e9edef; border-color: #8696a0; }
       #oxidezap-sound-sticker-status { margin-top: 10px; min-height: 18px; color: #8696a0; }
@@ -804,41 +974,572 @@
   const mountUI = () => {
     if (location.hostname !== 'web.whatsapp.com' || document.getElementById('oxidezap-sound-sticker-button')) return;
     addStyles();
+
     const status = element('div', { id: 'oxidezap-sound-sticker-status' });
-    const visual = element('input', {
-      type: 'file', id: 'oxidezap-visual', accept: 'video/*,image/gif,image/webp,image/png,image/jpeg',
+    const visualInput = element('input', {
+      type: 'file', id: 'oxidezap-visual',
+      accept: 'video/*,image/gif,image/webp,image/png,image/jpeg',
     });
-    const audio = element('input', {
+    const audioInput = element('input', {
       type: 'file', id: 'oxidezap-audio', accept: 'audio/*,video/*',
     });
-    const duration = element('input', { type: 'number', id: 'oxidezap-duration', min: '0.3', max: '60', step: '0.5', value: '10' });
-    const pack = element('input', { type: 'text', id: 'oxidezap-pack', placeholder: 'Sticker pack (optional)' });
-    const author = element('input', { type: 'text', id: 'oxidezap-author', placeholder: 'Author (optional)' });
-    const create = element('button', { class: 'create', type: 'button', text: 'Create and send' });
-    const clear = element('button', {
-      class: 'clear', type: 'button', title: 'Clear selected files', text: 'Clear files',
-      onclick: () => {
-        visual.value = '';
-        audio.value = '';
-        status.textContent = '';
-        status.classList.remove('error');
-        create.disabled = false;
-      },
+    const previewCanvas = element('canvas', { id: 'oxidezap-preview-canvas', width: 320, height: 320 });
+    const previewHint = element('div', {
+      class: 'oz-preview-hint',
+      text: 'Choose a video, GIF or image to preview and frame it.',
     });
+    const previewBadge = element('div', { class: 'oz-preview-badge' });
+    const previewHost = element('div', { class: 'oz-preview-host' },
+      previewCanvas, previewHint, previewBadge);
+    const playButton = element('button', { class: 'oz-secondary', type: 'button', text: '▶ Preview' });
+    const centerButton = element('button', { class: 'oz-secondary', type: 'button', text: 'Center crop' });
+    const zoomRange = element('input', { type: 'range', id: 'oxidezap-zoom', min: '1', max: '3', step: '0.05', value: '1' });
+    const zoomLabel = element('span', { class: 'oz-value', text: '1.00×' });
+    const startRange = element('input', { type: 'range', id: 'oxidezap-start', min: '0', max: '0', step: '0.05', value: '0' });
+    const startLabel = element('span', { class: 'oz-value', text: '0:00.0' });
+    const durationRange = element('input', { type: 'range', id: 'oxidezap-duration', min: '0.3', max: '60', step: '0.1', value: '10' });
+    const durationLabel = element('span', { class: 'oz-value', text: '0:10.0' });
+    const audioSourceSelect = element('select', { id: 'oxidezap-audio-source' },
+      element('option', { value: 'video', text: 'Video sound' }),
+      element('option', { value: 'file', text: 'Custom audio file' }),
+      element('option', { value: 'silent', text: 'Silent' }),
+    );
+    const audioStartRange = element('input', { type: 'range', id: 'oxidezap-audio-start', min: '0', max: '0', step: '0.05', value: '0' });
+    const audioStartLabel = element('span', { class: 'oz-value', text: '0:00.0' });
+    const volumeRange = element('input', { type: 'range', id: 'oxidezap-volume', min: '0', max: '2', step: '0.05', value: '1' });
+    const volumeLabel = element('span', { class: 'oz-value', text: '100%' });
+    const qualitySelect = element('select', { id: 'oxidezap-quality' },
+      element('option', { value: 'high', text: 'High' }),
+      element('option', { value: 'balanced', text: 'Balanced' }),
+      element('option', { value: 'compact', text: 'Compact' }),
+    );
+    const qualityHint = element('div', { class: 'oz-hint' });
+    const packInput = element('input', { type: 'text', id: 'oxidezap-pack', placeholder: 'Sticker pack (optional)' });
+    const authorInput = element('input', { type: 'text', id: 'oxidezap-author', placeholder: 'Author (optional)' });
+    const createButton = element('button', { class: 'create', type: 'button', text: 'Create and send' });
+    const clearButton = element('button', { class: 'clear', type: 'button', title: 'Reset all files and edits', text: 'Reset' });
+    const closeButton = element('button', { class: 'oz-close', type: 'button', title: 'Close editor', text: '×' });
+
+    const state = {
+      ...normalizeEditRequest({}),
+      preset: 'balanced',
+      audioSource: 'video',
+      visualKind: null,
+      visualUrl: null,
+      visualElement: null,
+      sourceWidth: 0,
+      sourceHeight: 0,
+      visualDuration: 0,
+      audioUrl: null,
+      audioElement: null,
+      audioDuration: 0,
+      playing: false,
+      playStop: 0,
+      playMonitor: 0,
+      audioContext: null,
+      mediaNodes: new WeakMap(),
+    };
+
+    const releaseVisual = () => {
+      stopPlayback();
+      if (state.visualUrl) {
+        URL.revokeObjectURL(state.visualUrl);
+        state.visualUrl = null;
+      }
+      if (state.visualElement && state.visualElement.parentElement) {
+        state.visualElement.parentElement.removeChild(state.visualElement);
+      }
+      state.visualElement = null;
+      state.visualKind = null;
+      state.sourceWidth = 0;
+      state.sourceHeight = 0;
+      state.visualDuration = 0;
+    };
+
+    const releaseAudio = () => {
+      stopPlayback();
+      if (state.audioUrl) {
+        URL.revokeObjectURL(state.audioUrl);
+        state.audioUrl = null;
+      }
+      if (state.audioElement && state.audioElement.parentElement) {
+        state.audioElement.parentElement.removeChild(state.audioElement);
+      }
+      state.audioElement = null;
+      state.audioDuration = 0;
+    };
+
+    const visualMaxDuration = () => {
+      if (state.visualKind === 'video' && state.visualDuration > 0) {
+        return Math.min(60, state.visualDuration);
+      }
+      return 60;
+    };
+
+    const drawPreview = () => {
+      const context = previewCanvas.getContext('2d');
+      context.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
+      const source = state.visualElement;
+      if (!source) return;
+      const width = state.sourceWidth || source.videoWidth || source.naturalWidth || 0;
+      const height = state.sourceHeight || source.videoHeight || source.naturalHeight || 0;
+      if (width > 0 && height > 0) {
+        const rect = cropGeometry(width, height, state.zoom, state.cropX, state.cropY);
+        try {
+          context.drawImage(source, rect.x, rect.y, rect.size, rect.size,
+            0, 0, previewCanvas.width, previewCanvas.height);
+        } catch (_error) { /* the frame is not ready yet */ }
+      }
+      context.save();
+      context.strokeStyle = 'rgba(255,255,255,0.22)';
+      context.lineWidth = 1;
+      for (let line = 1; line < 3; line += 1) {
+        const at = Math.round((previewCanvas.width / 3) * line) + 0.5;
+        context.beginPath();
+        context.moveTo(at, 0);
+        context.lineTo(at, previewCanvas.height);
+        context.stroke();
+        context.beginPath();
+        context.moveTo(0, at);
+        context.lineTo(previewCanvas.width, at);
+        context.stroke();
+      }
+      context.restore();
+      const time = state.visualKind === 'video' ? source.currentTime : 0;
+      previewBadge.textContent = fmtTime(time)
+        + (state.visualDuration > 0 ? ' / ' + fmtTime(state.visualDuration) : '');
+    };
+
+    const syncControls = () => {
+      const maxDuration = visualMaxDuration();
+      const maxStart = state.visualKind === 'video' && state.visualDuration > 0
+        ? Math.max(0, Math.min(59.7, state.visualDuration - 0.3))
+        : 0;
+      state.start = clamp(state.start, 0, maxStart);
+      const remaining = Math.max(0.3, Math.min(maxDuration - state.start, 60));
+      state.duration = clamp(state.duration, 0.3, remaining);
+      startRange.max = String(maxStart);
+      startRange.value = String(state.start);
+      startRange.disabled = maxStart <= 0;
+      startLabel.textContent = fmtTime(state.start);
+      durationRange.max = String(remaining);
+      durationRange.value = String(state.duration);
+      durationLabel.textContent = fmtTime(state.duration);
+      zoomRange.value = String(state.zoom);
+      zoomLabel.textContent = state.zoom.toFixed(2) + '×';
+      let audioMax = 0;
+      if (state.audioSource === 'file') {
+        audioMax = Math.max(0, (state.audioDuration || 0) - 0.3);
+      } else if (state.audioSource === 'video' && state.visualKind === 'video') {
+        audioMax = Math.max(0, remaining - 0.3);
+      }
+      state.audioStart = clamp(state.audioStart, 0, audioMax);
+      audioStartRange.max = String(audioMax);
+      audioStartRange.value = String(state.audioStart);
+      audioStartRange.disabled = audioMax <= 0 || state.audioSource === 'silent';
+      audioStartLabel.textContent = fmtTime(state.audioStart);
+      volumeRange.value = String(state.volume);
+      volumeRange.disabled = state.audioSource === 'silent';
+      volumeLabel.textContent = Math.round(state.volume * 100) + '%';
+      audioInput.style.display = state.audioSource === 'file' ? '' : 'none';
+      const videoSound = Array.from(audioSourceSelect.options)
+        .find((option) => option.value === 'video');
+      if (videoSound) videoSound.disabled = state.visualKind !== 'video';
+      if (state.visualKind === 'image' && state.audioSource === 'video') state.audioSource = 'silent';
+      audioSourceSelect.value = state.audioSource;
+      const preset = PRESETS[state.preset] || PRESETS.balanced;
+      qualityHint.textContent = preset.side + ' px · ' + preset.fps + ' fps · quality ' + preset.quality;
+      qualitySelect.value = state.preset;
+      createButton.disabled = !state.visualElement;
+    };
+
+    const applyVolume = (media, volume) => {
+      const context = ensureAudioContext();
+      if (!context) {
+        media.volume = Math.min(1, Math.max(0, volume));
+        return;
+      }
+      try {
+        let entry = state.mediaNodes.get(media);
+        if (!entry) {
+          const source = context.createMediaElementSource(media);
+          const gain = context.createGain();
+          source.connect(gain);
+          gain.connect(context.destination);
+          entry = { source, gain };
+          state.mediaNodes.set(media, entry);
+        }
+        entry.gain.gain.value = Math.max(0, volume);
+        media.volume = 1;
+      } catch (_error) {
+        media.volume = Math.min(1, Math.max(0, volume));
+      }
+    };
+
+    const ensureAudioContext = () => {
+      if (!state.audioContext) {
+        const Ctor = window.AudioContext || window.webkitAudioContext;
+        if (!Ctor) return null;
+        try {
+          state.audioContext = new Ctor();
+        } catch (_error) {
+          return null;
+        }
+      }
+      if (state.audioContext.state === 'suspended') {
+        state.audioContext.resume().catch(() => undefined);
+      }
+      return state.audioContext;
+    };
+
+    const stopPlayback = () => {
+      if (state.playStop) {
+        clearTimeout(state.playStop);
+        state.playStop = 0;
+      }
+      if (state.playMonitor) {
+        cancelAnimationFrame(state.playMonitor);
+        state.playMonitor = 0;
+      }
+      if (!state.playing) return;
+      state.playing = false;
+      if (state.visualElement && typeof state.visualElement.pause === 'function') {
+        state.visualElement.pause();
+      }
+      if (state.audioElement) state.audioElement.pause();
+      if (state.visualKind === 'video' && state.visualElement) {
+        state.visualElement.muted = true;
+      }
+      playButton.textContent = '▶ Preview';
+    };
+
+    const seekHiddenVideo = (video, time) => new Promise((resolve) => {
+      if (Math.abs(video.currentTime - time) < 0.02 && video.readyState >= 2) {
+        resolve();
+        return;
+      }
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        video.removeEventListener('seeked', done);
+        resolve();
+      };
+      video.addEventListener('seeked', done);
+      video.currentTime = time;
+      setTimeout(done, 2000);
+    });
+
+    const startPreview = async () => {
+      if (!state.visualElement) return;
+      if (state.playing) {
+        stopPlayback();
+        return;
+      }
+      stopPlayback();
+      const source = state.visualElement;
+      const duration = state.duration;
+      state.playing = true;
+      playButton.textContent = '■ Stop';
+      try {
+        if (state.visualKind === 'video') {
+          const target = clamp(state.start, 0, Math.max(0, state.visualDuration - 0.05));
+          await seekHiddenVideo(source, target);
+          if (state.audioSource === 'video') {
+            applyVolume(source, state.volume);
+            source.muted = false;
+          } else {
+            source.muted = true;
+          }
+          if (state.audioSource === 'file' && state.audioElement) {
+            state.audioElement.currentTime = Math.min(
+              state.audioStart, Math.max(0, state.audioDuration - 0.05));
+            applyVolume(state.audioElement, state.volume);
+            await state.audioElement.play();
+          }
+          await source.play();
+        } else {
+          source.muted = true;
+          if (state.audioSource === 'file' && state.audioElement) {
+            state.audioElement.currentTime = Math.min(
+              state.audioStart, Math.max(0, state.audioDuration - 0.05));
+            applyVolume(state.audioElement, state.volume);
+            await state.audioElement.play();
+          }
+        }
+      } catch (error) {
+        stopPlayback();
+        status.textContent = 'Preview failed: ' + (error && error.message || error);
+        status.classList.add('error');
+        return;
+      }
+      state.playStop = setTimeout(stopPlayback, Math.max(100, duration * 1000));
+      const monitor = () => {
+        if (!state.playing) return;
+        if (state.visualKind === 'video') {
+          const elapsed = source.currentTime - state.start;
+          if (elapsed >= duration - 0.01 || source.ended) {
+            stopPlayback();
+            return;
+          }
+        }
+        state.playMonitor = requestAnimationFrame(monitor);
+      };
+      state.playMonitor = requestAnimationFrame(monitor);
+    };
+
+    const loadVisual = (file) => {
+      releaseVisual();
+      if (!file) {
+        previewHint.hidden = false;
+        syncControls();
+        drawPreview();
+        return;
+      }
+      const url = URL.createObjectURL(file);
+      state.visualUrl = url;
+      previewHint.hidden = true;
+      if (String(file.type || '').startsWith('video/')) {
+        const video = document.createElement('video');
+        video.className = 'oz-hidden-media';
+        video.preload = 'auto';
+        video.muted = true;
+        video.playsInline = true;
+        video.setAttribute('playsinline', '');
+        video.src = url;
+        previewHost.append(video);
+        state.visualKind = 'video';
+        state.visualElement = video;
+        video.addEventListener('loadedmetadata', () => {
+          state.sourceWidth = video.videoWidth || 0;
+          state.sourceHeight = video.videoHeight || 0;
+          const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 60;
+          state.visualDuration = duration;
+          state.start = 0;
+          state.duration = Math.min(10, Math.min(60, duration));
+          syncControls();
+          drawPreview();
+        }, { once: true });
+        video.addEventListener('seeked', () => drawPreview());
+        video.load();
+      } else {
+        const image = document.createElement('img');
+        image.className = 'oz-hidden-media';
+        image.alt = '';
+        previewHost.append(image);
+        state.visualKind = 'image';
+        state.visualElement = image;
+        image.addEventListener('load', () => {
+          state.sourceWidth = image.naturalWidth || 0;
+          state.sourceHeight = image.naturalHeight || 0;
+          state.visualDuration = 0;
+          state.start = 0;
+          state.duration = Math.min(state.duration, 60);
+          syncControls();
+          drawPreview();
+        }, { once: true });
+        image.addEventListener('error', () => {
+          status.textContent = 'Cannot read this image.';
+          status.classList.add('error');
+        }, { once: true });
+        image.src = url;
+      }
+      syncControls();
+    };
+
+    let drag = null;
+    previewCanvas.addEventListener('pointerdown', (event) => {
+      if (!state.visualElement) return;
+      if (previewCanvas.setPointerCapture) previewCanvas.setPointerCapture(event.pointerId);
+      drag = { x: event.clientX, y: event.clientY, cropX: state.cropX, cropY: state.cropY };
+      event.preventDefault();
+    });
+    previewCanvas.addEventListener('pointermove', (event) => {
+      if (!drag) return;
+      const width = state.sourceWidth || 0;
+      const height = state.sourceHeight || 0;
+      if (width <= 0 || height <= 0) return;
+      const rect = cropGeometry(width, height, state.zoom, 0.5, 0.5);
+      const freeX = Math.max(0, width - rect.size);
+      const freeY = Math.max(0, height - rect.size);
+      const cssWidth = previewCanvas.getBoundingClientRect().width || 320;
+      const sourcePerCss = rect.size / cssWidth;
+      const dx = (event.clientX - drag.x) * sourcePerCss;
+      const dy = (event.clientY - drag.y) * sourcePerCss;
+      state.cropX = freeX > 0 ? clamp(drag.cropX - dx / freeX, 0, 1) : 0.5;
+      state.cropY = freeY > 0 ? clamp(drag.cropY - dy / freeY, 0, 1) : 0.5;
+      drawPreview();
+    });
+    const endDrag = () => { drag = null; };
+    previewCanvas.addEventListener('pointerup', endDrag);
+    previewCanvas.addEventListener('pointercancel', endDrag);
+
+    visualInput.addEventListener('change', () => {
+      status.textContent = '';
+      status.classList.remove('error');
+      loadVisual(visualInput.files && visualInput.files[0]);
+    });
+    audioInput.addEventListener('change', () => {
+      releaseAudio();
+      const file = audioInput.files && audioInput.files[0];
+      if (!file) {
+        syncControls();
+        return;
+      }
+      const url = URL.createObjectURL(file);
+      state.audioUrl = url;
+      const audio = document.createElement('audio');
+      audio.className = 'oz-hidden-media';
+      audio.preload = 'auto';
+      audio.src = url;
+      previewHost.append(audio);
+      state.audioElement = audio;
+      audio.addEventListener('loadedmetadata', () => {
+        state.audioDuration = Number.isFinite(audio.duration) ? audio.duration : 0;
+        syncControls();
+      }, { once: true });
+      audio.load();
+      syncControls();
+    });
+    audioSourceSelect.addEventListener('change', () => {
+      stopPlayback();
+      state.audioSource = audioSourceSelect.value;
+      syncControls();
+    });
+    qualitySelect.addEventListener('change', () => {
+      state.preset = PRESETS[qualitySelect.value] ? qualitySelect.value : 'balanced';
+      syncControls();
+    });
+    zoomRange.addEventListener('input', () => {
+      state.zoom = clamp(Number(zoomRange.value) || 1, 1, 4);
+      drawPreview();
+      syncControls();
+    });
+    centerButton.addEventListener('click', () => {
+      state.zoom = 1;
+      state.cropX = 0.5;
+      state.cropY = 0.5;
+      drawPreview();
+      syncControls();
+    });
+    startRange.addEventListener('input', () => {
+      stopPlayback();
+      state.start = clamp(Number(startRange.value) || 0, 0, 3600);
+      if (state.visualKind === 'video' && state.visualElement) {
+        state.visualElement.currentTime = state.start;
+      }
+      syncControls();
+      drawPreview();
+    });
+    durationRange.addEventListener('input', () => {
+      stopPlayback();
+      state.duration = clamp(Number(durationRange.value) || 10, 0.3, 60);
+      syncControls();
+    });
+    audioStartRange.addEventListener('input', () => {
+      stopPlayback();
+      state.audioStart = clamp(Number(audioStartRange.value) || 0, 0, 3600);
+      syncControls();
+    });
+    volumeRange.addEventListener('input', () => {
+      state.volume = clamp(Number(volumeRange.value) || 0, 0, 2);
+      syncControls();
+    });
+    playButton.addEventListener('click', startPreview);
+
+    clearButton.addEventListener('click', () => {
+      stopPlayback();
+      releaseVisual();
+      releaseAudio();
+      visualInput.value = '';
+      audioInput.value = '';
+      Object.assign(state, normalizeEditRequest({}), {
+        preset: 'balanced',
+        audioSource: 'video',
+        visualKind: null,
+        visualDuration: 0,
+        sourceWidth: 0,
+        sourceHeight: 0,
+        audioDuration: 0,
+      });
+      previewHint.hidden = false;
+      previewBadge.textContent = '';
+      status.textContent = '';
+      status.classList.remove('error');
+      drawPreview();
+      syncControls();
+    });
+
+    let previewLoop = 0;
+    let lastDraw = 0;
+    const previewTick = (now) => {
+      if (panel.hidden) {
+        previewLoop = 0;
+        return;
+      }
+      if (state.playing || state.visualKind === 'image' || now - lastDraw > 120) {
+        lastDraw = now;
+        drawPreview();
+      }
+      previewLoop = requestAnimationFrame(previewTick);
+    };
+    const startPreviewLoop = () => {
+      if (!previewLoop) previewLoop = requestAnimationFrame(previewTick);
+    };
+
+    const field = (label, ...children) => element('div', { class: 'oz-field' },
+      element('label', { class: 'oz-label', text: label }), ...children);
+    const sliderRow = (range, label) => element('div', { class: 'oz-slider-row' }, range, label);
+
     const panel = element('div', { id: 'oxidezap-sound-sticker-panel', hidden: 'hidden' },
-      element('strong', { text: 'Sound sticker' }),
-      element('label', { text: 'Video, GIF or image' }), visual,
-      element('label', { text: 'Audio (optional — defaults to the video sound)' }), audio,
-      clear,
-      element('label', { text: 'Seconds' }), duration,
-      element('label', { text: 'Pack' }), pack,
-      element('label', { text: 'Author' }), author,
-      create, status,
+      element('div', { class: 'oz-title-row' },
+        element('strong', { text: 'Sound sticker' }),
+        closeButton,
+      ),
+      field('Visual (video, GIF or image)', visualInput),
+      previewHost,
+      element('div', { class: 'oz-row' }, playButton, centerButton),
+      element('div', { class: 'oz-hint', text: 'Drag the preview to frame the square sticker.' }),
+      field('Zoom', sliderRow(zoomRange, zoomLabel)),
+      field('Timeline start', sliderRow(startRange, startLabel)),
+      field('Duration', sliderRow(durationRange, durationLabel)),
+      field('Audio', audioSourceSelect),
+      audioInput,
+      field('Audio start', sliderRow(audioStartRange, audioStartLabel)),
+      field('Volume', sliderRow(volumeRange, volumeLabel)),
+      field('Output quality', qualitySelect, qualityHint),
+      field('Pack', packInput),
+      field('Author', authorInput),
+      element('div', { class: 'oz-row' }, clearButton),
+      createButton,
+      status,
     );
     const button = element('button', {
       id: 'oxidezap-sound-sticker-button', type: 'button', title: 'Create a sound sticker', text: '🔊',
-      onclick: () => { panel.hidden = !panel.hidden; },
+      onclick: () => {
+        panel.hidden = !panel.hidden;
+        if (!panel.hidden) {
+          startPreviewLoop();
+          syncControls();
+          drawPreview();
+        } else {
+          stopPlayback();
+        }
+      },
     });
+    closeButton.addEventListener('click', () => {
+      panel.hidden = true;
+      stopPlayback();
+    });
+    panel.addEventListener('keydown', (event) => {
+      event.stopPropagation();
+      if (event.key === 'Escape') {
+        panel.hidden = true;
+        stopPlayback();
+      }
+    });
+    panel.addEventListener('pointerdown', (event) => event.stopPropagation());
+    panel.addEventListener('wheel', (event) => event.stopPropagation(), { passive: true });
     document.body.append(button, panel);
 
     const settingsSelectors = [
@@ -852,10 +1553,10 @@
     ];
     const headerRow = () => {
       const wordmark = Array.from(document.querySelectorAll('span'))
-        .find((element) => (element.textContent || '').trim() === 'wa-wordmark'
-          && element.getBoundingClientRect().top < 120);
+        .find((candidate) => (candidate.textContent || '').trim() === 'wa-wordmark'
+          && candidate.getBoundingClientRect().top < 120);
       if (!wordmark) return null;
-      let row = wordmark.parentElement?.parentElement;
+      let row = wordmark.parentElement && wordmark.parentElement.parentElement;
       while (row && row.parentElement) {
         const rect = row.getBoundingClientRect();
         if (rect.width >= 500 && rect.width <= 900
@@ -864,19 +1565,7 @@
       }
       return wordmark.parentElement;
     };
-    const headerButtons = () => {
-      const row = headerRow();
-      if (!row) return [];
-      return Array.from(row.querySelectorAll('[data-testid], [aria-label], [title], button, [role="button"], span, div'))
-        .filter((element) => element !== button && !panel.contains(element)
-          && element.getBoundingClientRect().width >= 16)
-        .sort((left, right) =>
-          right.getBoundingClientRect().right - left.getBoundingClientRect().right);
-    };
     const placeButton = () => {
-      const settings = settingsSelectors
-        .map((selector) => document.querySelector(selector))
-        .find((candidate) => candidate && candidate.isConnected);
       const row = headerRow();
       if (!row) return false;
       if (button.parentElement !== row) row.appendChild(button);
@@ -899,28 +1588,60 @@
       }
     };
 
-    create.addEventListener('click', async () => {
-      if (!visual.files || !visual.files[0]) {
+    createButton.addEventListener('click', async () => {
+      const visualFile = visualInput.files && visualInput.files[0];
+      if (!visualFile) {
         status.textContent = 'Choose a video, GIF or image first.';
         status.classList.add('error');
         return;
       }
-      create.disabled = true;
+      if (state.audioSource === 'file' && !(audioInput.files && audioInput.files[0])) {
+        status.textContent = 'Choose an audio file or pick another audio source.';
+        status.classList.add('error');
+        return;
+      }
+      stopPlayback();
+      const preset = PRESETS[state.preset] || PRESETS.balanced;
+      const edit = normalizeEditRequest({
+        start: state.start,
+        duration: state.duration,
+        cropX: state.cropX,
+        cropY: state.cropY,
+        zoom: state.zoom,
+        audioStart: state.audioStart,
+        volume: state.volume,
+        mute: state.audioSource === 'silent',
+        side: preset.side,
+        fps: preset.fps,
+        quality: preset.quality,
+      });
+      const audioFile = state.audioSource === 'file' ? audioInput.files[0] : null;
+      createButton.disabled = true;
       status.textContent = 'Creating sound sticker…';
       status.classList.remove('error');
       const result = await API.run({
-        visual: visual.files[0],
-        visualName: visual.files[0].name,
-        audio: audio.files && audio.files[0],
-        audioName: audio.files && audio.files[0] ? audio.files[0].name : null,
-        start: 0,
-        duration: Number(duration.value) || 10,
-        pack: pack.value,
-        author: author.value,
+        visual: visualFile,
+        visualName: visualFile.name,
+        audio: audioFile,
+        audioName: audioFile ? audioFile.name : null,
+        start: edit.start,
+        duration: edit.duration,
+        cropX: edit.cropX,
+        cropY: edit.cropY,
+        zoom: edit.zoom,
+        audioStart: edit.audioStart,
+        volume: edit.volume,
+        mute: edit.mute,
+        side: edit.side,
+        fps: edit.fps,
+        quality: edit.quality,
+        pack: packInput.value,
+        author: authorInput.value,
         sizes: [
-          { side: 512, fps: 15, quality: 0.72 },
-          { side: 384, fps: 12, quality: 0.7 },
-          { side: 256, fps: 10, quality: 0.65 },
+          { side: preset.side, fps: preset.fps, quality: preset.quality / 100 },
+          { side: 512, fps: 12, quality: 0.62 },
+          { side: 384, fps: 10, quality: 0.55 },
+          { side: 256, fps: 10, quality: 0.45 },
         ],
       });
       status.textContent = result.ok
@@ -928,8 +1649,10 @@
           + Math.round(result.audioBytes / 1000) + ' KB audio)'
         : result.error;
       status.classList.toggle('error', !result.ok);
-      create.disabled = false;
+      createButton.disabled = !state.visualElement;
     });
+
+    syncControls();
   };
 
   report('info', 'capabilities', API.capabilities());

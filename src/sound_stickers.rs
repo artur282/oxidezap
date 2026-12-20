@@ -21,6 +21,107 @@ pub const MAX_CHUNK_BASE64_BYTES: usize = 128 * 1024;
 pub const MAX_MESSAGE_BYTES: usize = 512 * 1024;
 const JOB_STALE_AFTER: Duration = Duration::from_secs(180);
 
+/// WhatsApp's sound sticker limits: the animated WebP stays under 1 MB and the
+/// AAC audio stays under 1 MB. The converter retries lower presets until the
+/// WebP fits.
+pub const MAX_STICKER_BYTES: usize = 950_000;
+pub const MAX_AUDIO_BYTES: usize = 1_000_000;
+
+const MAX_START_SECONDS: f64 = 3600.0;
+const MIN_SIDE: u32 = 128;
+const MAX_SIDE: u32 = 512;
+const MIN_FPS: u32 = 1;
+const MAX_FPS: u32 = 30;
+const MIN_QUALITY: u32 = 1;
+const MAX_QUALITY: u32 = 100;
+const MAX_ZOOM: f64 = 4.0;
+const MAX_VOLUME: f64 = 2.0;
+
+/// Edits made in the in-page sticker editor. Every field is clamped by
+/// [`EditSettings::sanitized`] before it reaches ffmpeg.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditSettings {
+    /// Start offset into the visual, in seconds.
+    pub start: f64,
+    /// Horizontal focus of the square crop, 0 = left edge, 1 = right edge.
+    pub crop_x: f64,
+    /// Vertical focus of the square crop, 0 = top edge, 1 = bottom edge.
+    pub crop_y: f64,
+    /// Crop zoom: 1 uses the largest square, 2 uses half of that square.
+    pub zoom: f64,
+    /// Start offset into the audio track, in seconds.
+    pub audio_start: f64,
+    /// Audio gain multiplier, 0 = silent, 1 = original, 2 = +6 dB.
+    pub volume: f64,
+    /// Discard all audio and encode silence.
+    pub mute: bool,
+    /// Output side length in pixels (square WebP).
+    pub side: u32,
+    /// Output frame rate.
+    pub fps: u32,
+    /// WebP quality passed to ffmpeg (1-100).
+    pub quality: u32,
+}
+
+impl Default for EditSettings {
+    fn default() -> Self {
+        Self {
+            start: 0.0,
+            crop_x: 0.5,
+            crop_y: 0.5,
+            zoom: 1.0,
+            audio_start: 0.0,
+            volume: 1.0,
+            mute: false,
+            side: 512,
+            fps: 12,
+            quality: 62,
+        }
+    }
+}
+
+impl EditSettings {
+    /// Clamps every field to the supported range and replaces non-finite
+    /// numbers with defaults, so a hostile page cannot pass NaN or huge values
+    /// into ffmpeg.
+    pub fn sanitized(mut self) -> Self {
+        let defaults = Self::default();
+        if !self.start.is_finite() {
+            self.start = defaults.start;
+        }
+        if !self.crop_x.is_finite() {
+            self.crop_x = defaults.crop_x;
+        }
+        if !self.crop_y.is_finite() {
+            self.crop_y = defaults.crop_y;
+        }
+        if !self.zoom.is_finite() {
+            self.zoom = defaults.zoom;
+        }
+        if !self.audio_start.is_finite() {
+            self.audio_start = defaults.audio_start;
+        }
+        if !self.volume.is_finite() {
+            self.volume = defaults.volume;
+        }
+        self.start = self.start.clamp(0.0, MAX_START_SECONDS);
+        self.crop_x = self.crop_x.clamp(0.0, 1.0);
+        self.crop_y = self.crop_y.clamp(0.0, 1.0);
+        self.zoom = self.zoom.clamp(1.0, MAX_ZOOM);
+        self.audio_start = self.audio_start.clamp(0.0, MAX_START_SECONDS);
+        self.volume = self.volume.clamp(0.0, MAX_VOLUME);
+        self.side = self.side.clamp(MIN_SIDE, MAX_SIDE);
+        self.fps = self.fps.clamp(MIN_FPS, MAX_FPS);
+        self.quality = self.quality.clamp(MIN_QUALITY, MAX_QUALITY);
+        self
+    }
+
+    /// Static images are silent unless the user supplies an audio file.
+    fn is_silent(&self, has_audio_file: bool, visual_is_image: bool) -> bool {
+        self.mute || (visual_is_image && !has_audio_file)
+    }
+}
+
 /// Sticker job ids become directory names, so only a small identifier charset
 /// is accepted. UUIDs from the page match this rule.
 pub fn valid_job_id(id: &str) -> bool {
@@ -50,6 +151,7 @@ pub enum PageMessage {
         seconds: f64,
         pack: String,
         author: String,
+        edit: EditSettings,
     },
     ConvertChunk {
         id: String,
@@ -71,6 +173,7 @@ pub struct ConversionJobInput {
     pub seconds: f64,
     pub pack: String,
     pub author: String,
+    pub edit: EditSettings,
 }
 
 #[derive(Debug)]
@@ -90,6 +193,7 @@ pub struct ConversionJob {
     pub pack: String,
     #[allow(dead_code)]
     pub author: String,
+    pub edit: EditSettings,
     started_at: Instant,
 }
 
@@ -129,6 +233,7 @@ impl ConversionJobs {
                 seconds: input.seconds,
                 pack: input.pack,
                 author: input.author,
+                edit: input.edit.sanitized(),
                 started_at: Instant::now(),
             },
         );
@@ -182,6 +287,42 @@ fn job_id(value: &Value) -> Option<String> {
     valid_job_id(&id).then_some(id)
 }
 
+fn number(value: &Value, name: &str, default: f64) -> f64 {
+    value
+        .get(name)
+        .and_then(Value::as_f64)
+        .filter(|number| number.is_finite())
+        .unwrap_or(default)
+}
+
+fn unsigned(value: &Value, name: &str, default: u32) -> u32 {
+    value
+        .get(name)
+        .and_then(Value::as_u64)
+        .map(|number| number.min(u64::from(u32::MAX)) as u32)
+        .unwrap_or(default)
+}
+
+fn edit_from(value: &Value) -> EditSettings {
+    let defaults = EditSettings::default();
+    EditSettings {
+        start: number(value, "start", defaults.start),
+        crop_x: number(value, "cropX", defaults.crop_x),
+        crop_y: number(value, "cropY", defaults.crop_y),
+        zoom: number(value, "zoom", defaults.zoom),
+        audio_start: number(value, "audioStart", defaults.audio_start),
+        volume: number(value, "volume", defaults.volume),
+        mute: value
+            .get("mute")
+            .and_then(Value::as_bool)
+            .unwrap_or(defaults.mute),
+        side: unsigned(value, "side", defaults.side),
+        fps: unsigned(value, "fps", defaults.fps),
+        quality: unsigned(value, "quality", defaults.quality),
+    }
+    .sanitized()
+}
+
 pub fn parse_message(message: &str) -> Option<PageMessage> {
     if message.len() > MAX_MESSAGE_BYTES {
         return None;
@@ -207,6 +348,7 @@ pub fn parse_message(message: &str) -> Option<PageMessage> {
             seconds: value.get("seconds")?.as_f64()?,
             pack: field(&value, "pack").unwrap_or_default(),
             author: field(&value, "author").unwrap_or_default(),
+            edit: edit_from(&value),
         }),
         "convert-chunk" => Some(PageMessage::ConvertChunk {
             id: job_id(&value)?,
@@ -321,6 +463,157 @@ impl Drop for JobDirectory {
     }
 }
 
+fn ffmpeg_base() -> Vec<String> {
+    vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+    ]
+}
+
+fn seconds_arg(value: f64) -> String {
+    format!("{value:.3}")
+}
+
+/// Builds the crop/scale/fps filter shared by every visual preset. The crop
+/// keeps a square of `min(iw, ih) / zoom` pixels positioned by the normalized
+/// focus point (`crop_x`, `crop_y`), so the result is never stretched.
+pub fn visual_filter(edit: &EditSettings, side: u32, fps: u32) -> String {
+    let zoom = edit.zoom.clamp(1.0, MAX_ZOOM);
+    let cx = edit.crop_x.clamp(0.0, 1.0);
+    let cy = edit.crop_y.clamp(0.0, 1.0);
+    format!(
+        "crop=w='max(2,min(iw,ih)/{zoom:.4})':h='max(2,min(iw,ih)/{zoom:.4})':x='(iw-ow)*{cx:.4}':y='(ih-oh)*{cy:.4}',scale={side}:{side}:flags=lanczos,fps={fps}"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visual_args(
+    visual_path: &Path,
+    visual_ext: &str,
+    visual_mime: &str,
+    seconds: f64,
+    edit: &EditSettings,
+    side: u32,
+    fps: u32,
+    quality: u32,
+    output: &Path,
+) -> Vec<String> {
+    let mut args = ffmpeg_base();
+    if is_image(visual_mime, visual_ext) && visual_ext != "gif" && visual_ext != "webp" {
+        args.push("-loop".into());
+        args.push("1".into());
+        args.push("-framerate".into());
+        args.push(fps.to_string());
+    }
+    if edit.start > 0.0 {
+        args.push("-ss".into());
+        args.push(seconds_arg(edit.start));
+    }
+    args.push("-i".into());
+    args.push(visual_path.to_string_lossy().into_owned());
+    args.push("-map".into());
+    args.push("0:v:0".into());
+    args.push("-vf".into());
+    args.push(visual_filter(edit, side, fps));
+    args.push("-t".into());
+    args.push(seconds_arg(seconds));
+    args.push("-c:v".into());
+    args.push("libwebp_anim".into());
+    args.push("-quality".into());
+    args.push(quality.to_string());
+    args.push("-loop".into());
+    args.push("0".into());
+    args.push(output.to_string_lossy().into_owned());
+    args
+}
+
+fn audio_args(
+    visual_path: &Path,
+    visual_ext: &str,
+    visual_mime: &str,
+    audio_path: Option<&Path>,
+    seconds: f64,
+    edit: &EditSettings,
+    output: &Path,
+) -> Vec<String> {
+    let mut args = ffmpeg_base();
+    let visual_is_image = is_image(visual_mime, visual_ext);
+    let silent = edit.is_silent(audio_path.is_some(), visual_is_image);
+    let mut filter: Vec<String> = Vec::new();
+    if silent {
+        args.push("-f".into());
+        args.push("lavfi".into());
+        args.push("-i".into());
+        args.push("anullsrc=r=48000:cl=mono".into());
+    } else if let Some(path) = audio_path {
+        if edit.audio_start > 0.0 {
+            args.push("-ss".into());
+            args.push(seconds_arg(edit.audio_start));
+        }
+        args.push("-i".into());
+        args.push(path.to_string_lossy().into_owned());
+        if (edit.volume - 1.0).abs() > f64::EPSILON {
+            filter.push(format!("volume={:.3}", edit.volume));
+        }
+        filter.push("apad".into());
+    } else {
+        if edit.start > 0.0 {
+            args.push("-ss".into());
+            args.push(seconds_arg(edit.start));
+        }
+        args.push("-i".into());
+        args.push(visual_path.to_string_lossy().into_owned());
+        if edit.audio_start > 0.0 {
+            filter.push(format!(
+                "atrim=start={:.3},asetpts=PTS-STARTPTS",
+                edit.audio_start
+            ));
+        }
+        if (edit.volume - 1.0).abs() > f64::EPSILON {
+            filter.push(format!("volume={:.3}", edit.volume));
+        }
+        filter.push("apad".into());
+    }
+    args.push("-vn".into());
+    if !filter.is_empty() {
+        args.push("-af".into());
+        args.push(filter.join(","));
+    }
+    args.push("-ac".into());
+    args.push("1".into());
+    args.push("-ar".into());
+    args.push("48000".into());
+    args.push("-c:a".into());
+    args.push("aac".into());
+    args.push("-b:a".into());
+    args.push("48k".into());
+    args.push("-t".into());
+    args.push(seconds_arg(seconds));
+    args.push(output.to_string_lossy().into_owned());
+    args
+}
+
+/// Preset ladder tried until the WebP fits the sound sticker byte budget.
+/// Starts with the user's chosen output quality and only lowers side, fps or
+/// quality afterwards.
+pub fn quality_candidates(edit: &EditSettings) -> Vec<(u32, u32, u32)> {
+    let edit = edit.clone().sanitized();
+    let requested = (edit.side, edit.fps, edit.quality);
+    let mut candidates = vec![requested];
+    for preset in [(512, 12, 62), (384, 10, 55), (256, 10, 45), (192, 8, 38)] {
+        if preset.0 > edit.side || candidates.contains(&preset) {
+            continue;
+        }
+        let lower = preset.0 < edit.side || preset.1 < edit.fps || preset.2 < edit.quality;
+        if lower {
+            candidates.push(preset);
+        }
+    }
+    candidates
+}
+
 pub fn convert(job: &ConversionJob) -> Result<ConvertedMedia> {
     let visual_ext = extension(
         &job.visual_name,
@@ -336,54 +629,39 @@ pub fn convert(job: &ConversionJob) -> Result<ConvertedMedia> {
     let visual_path = dir.join(format!("visual.{visual_ext}"));
     fs::write(&visual_path, &job.visual)?;
 
-    let seconds = job.seconds.clamp(0.3, 60.0);
-    let mut video_args = vec![
-        "-y".into(),
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "error".into(),
-    ];
-    if is_image(&job.visual_mime, &visual_ext) && visual_ext != "gif" && visual_ext != "webp" {
-        video_args.push("-loop".into());
-        video_args.push("1".into());
-    }
-    video_args.push("-i".into());
-    video_args.push(visual_path.to_string_lossy().into_owned());
-    video_args.push("-map".into());
-    video_args.push("0:v:0".into());
-    video_args.push("-vf".into());
-    video_args.push("fps=12,scale=512:512:flags=lanczos".into());
-    video_args.push("-t".into());
-    video_args.push(seconds.to_string());
-    video_args.push("-c:v".into());
-    video_args.push("libwebp_anim".into());
-    video_args.push("-quality".into());
-    video_args.push("62".into());
-    video_args.push("-loop".into());
-    video_args.push("0".into());
+    let seconds = if job.seconds.is_finite() {
+        job.seconds.clamp(0.3, 60.0)
+    } else {
+        10.0
+    };
+    let edit = job.edit.clone().sanitized();
     let webp_path = dir.join("sticker.webp");
-    video_args.push(webp_path.to_string_lossy().into_owned());
-    run_ffmpeg(&video_args)?;
-
-    let ogg_path = dir.join("sticker.m4a");
-    let mut audio_args = vec![
-        "-y".into(),
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "error".into(),
-    ];
-    let audio_path = if job.audio.is_empty() {
-        if is_image(&job.visual_mime, &visual_ext) {
-            audio_args.push("-f".into());
-            audio_args.push("lavfi".into());
-            audio_args.push("-i".into());
-            audio_args.push("anullsrc=r=48000:cl=mono".into());
-            None
-        } else {
-            audio_args.push("-i".into());
-            audio_args.push(visual_path.to_string_lossy().into_owned());
-            Some(visual_path.clone())
+    let mut sticker_bytes = None;
+    for (side, fps, quality) in quality_candidates(&edit) {
+        let args = visual_args(
+            &visual_path,
+            &visual_ext,
+            &job.visual_mime,
+            seconds,
+            &edit,
+            side,
+            fps,
+            quality,
+            &webp_path,
+        );
+        run_ffmpeg(&args)?;
+        let bytes = fs::read(&webp_path)?;
+        if bytes.len() <= MAX_STICKER_BYTES {
+            sticker_bytes = Some(bytes);
+            break;
         }
+    }
+    let Some(webp) = sticker_bytes else {
+        bail!("The animation does not fit in 1 MB. Try a shorter duration or a smaller zoom.");
+    };
+
+    let audio_path = if job.audio.is_empty() {
+        None
     } else {
         let audio_ext = extension(
             job.audio_name.as_deref().unwrap_or("audio"),
@@ -394,28 +672,27 @@ pub fn convert(job: &ConversionJob) -> Result<ConvertedMedia> {
         }
         let path = dir.join(format!("audio.{audio_ext}"));
         fs::write(&path, &job.audio)?;
-        audio_args.push("-i".into());
-        audio_args.push(path.to_string_lossy().into_owned());
         Some(path)
     };
-    let _ = audio_path;
-    audio_args.push("-vn".into());
-    audio_args.push("-ac".into());
-    audio_args.push("1".into());
-    audio_args.push("-ar".into());
-    audio_args.push("48000".into());
-    audio_args.push("-c:a".into());
-    audio_args.push("aac".into());
-    audio_args.push("-b:a".into());
-    audio_args.push("48k".into());
-    audio_args.push("-t".into());
-    audio_args.push(seconds.to_string());
-    audio_args.push(ogg_path.to_string_lossy().into_owned());
-    run_ffmpeg(&audio_args)?;
+    let m4a_path = dir.join("sticker.m4a");
+    let audio = audio_args(
+        &visual_path,
+        &visual_ext,
+        &job.visual_mime,
+        audio_path.as_deref(),
+        seconds,
+        &edit,
+        &m4a_path,
+    );
+    run_ffmpeg(&audio)?;
+    let audio_bytes = fs::read(&m4a_path)?;
+    if audio_bytes.len() > MAX_AUDIO_BYTES {
+        bail!("The audio is too large for a sound sticker");
+    }
 
     Ok(ConvertedMedia {
-        webp_base64: encode_base64(&fs::read(&webp_path)?),
-        ogg_base64: encode_base64(&fs::read(&ogg_path)?),
+        webp_base64: encode_base64(&webp),
+        ogg_base64: encode_base64(&audio_bytes),
         mime: "audio/m4a".to_owned(),
         seconds,
     })
@@ -477,6 +754,7 @@ mod tests {
             seconds: 5.5,
             pack: "P".into(),
             author: "A".into(),
+            edit: EditSettings::default(),
         });
         jobs.add_chunk("x1", "visual", &encode_base64(b"video"))
             .unwrap();
@@ -562,6 +840,7 @@ mod tests {
             seconds: 1.0,
             pack: String::new(),
             author: String::new(),
+            edit: EditSettings::default(),
         };
         for index in 0..MAX_PENDING_JOBS {
             assert!(jobs.begin(input(&format!("job-{index}"))));
@@ -586,6 +865,7 @@ mod tests {
             seconds: 1.0,
             pack: String::new(),
             author: String::new(),
+            edit: EditSettings::default(),
         }));
         let oversized = "A".repeat(MAX_CHUNK_BASE64_BYTES + 4);
         assert!(jobs.add_chunk("x1", "visual", &oversized).is_none());
@@ -598,9 +878,242 @@ mod tests {
             seconds: 1.0,
             pack: String::new(),
             author: String::new(),
+            edit: EditSettings::default(),
         }));
         let job = jobs.finish("x1").unwrap();
         assert!(job.visual.is_empty());
+    }
+
+    #[test]
+    fn convert_begin_carries_sanitized_edit_fields() {
+        let raw = r#"{"kind":"convert-begin","id":"x1","visualName":"clip.mp4","seconds":4,"start":2.5,"cropX":0.25,"cropY":0.75,"zoom":2,"audioStart":1.25,"volume":1.5,"mute":true,"side":384,"fps":15,"quality":78}"#;
+        let Some(PageMessage::ConvertBegin { edit, .. }) = parse_message(raw) else {
+            panic!("expected a convert-begin message");
+        };
+        assert_eq!(
+            edit,
+            EditSettings {
+                start: 2.5,
+                crop_x: 0.25,
+                crop_y: 0.75,
+                zoom: 2.0,
+                audio_start: 1.25,
+                volume: 1.5,
+                mute: true,
+                side: 384,
+                fps: 15,
+                quality: 78,
+            }
+        );
+
+        let legacy = r#"{"kind":"convert-begin","id":"x2","visualName":"a.png","seconds":1}"#;
+        let Some(PageMessage::ConvertBegin { edit, .. }) = parse_message(legacy) else {
+            panic!("expected a legacy convert-begin message");
+        };
+        assert_eq!(edit, EditSettings::default());
+
+        let hostile = r#"{"kind":"convert-begin","id":"x3","visualName":"a.png","seconds":1,"start":-9,"cropX":5,"cropY":-2,"zoom":99,"audioStart":-1,"volume":9,"side":99999,"fps":0,"quality":300}"#;
+        let Some(PageMessage::ConvertBegin { edit, .. }) = parse_message(hostile) else {
+            panic!("expected a clamped convert-begin message");
+        };
+        assert_eq!(edit.start, 0.0);
+        assert_eq!(edit.crop_x, 1.0);
+        assert_eq!(edit.crop_y, 0.0);
+        assert_eq!(edit.zoom, MAX_ZOOM);
+        assert_eq!(edit.audio_start, 0.0);
+        assert_eq!(edit.volume, MAX_VOLUME);
+        assert_eq!(edit.side, MAX_SIDE);
+        assert_eq!(edit.fps, MIN_FPS);
+        assert_eq!(edit.quality, MAX_QUALITY);
+    }
+
+    #[test]
+    fn visual_filter_encodes_crop_focus_zoom_and_output_preset() {
+        let edit = EditSettings {
+            crop_x: 0.25,
+            crop_y: 0.75,
+            zoom: 2.0,
+            ..EditSettings::default()
+        };
+        let filter = visual_filter(&edit, 512, 15);
+        assert!(filter.contains("min(iw,ih)/2.0000"), "{filter}");
+        assert!(filter.contains("(iw-ow)*0.2500"), "{filter}");
+        assert!(filter.contains("(ih-oh)*0.7500"), "{filter}");
+        assert!(filter.contains("scale=512:512:flags=lanczos"), "{filter}");
+        assert!(filter.ends_with("fps=15"), "{filter}");
+        let centered = visual_filter(&EditSettings::default(), 384, 10);
+        assert!(centered.contains("(iw-ow)*0.5000"), "{centered}");
+        assert!(
+            centered.contains("scale=384:384:flags=lanczos"),
+            "{centered}"
+        );
+    }
+
+    #[test]
+    fn audio_args_cover_trim_volume_embedded_audio_and_silence() {
+        let double = |args: &[String], pair: (&str, &str)| {
+            args.windows(2)
+                .any(|window| window[0] == pair.0 && window[1] == pair.1)
+        };
+        let silent = audio_args(
+            Path::new("visual.mp4"),
+            "mp4",
+            "video/mp4",
+            None,
+            3.0,
+            &EditSettings {
+                mute: true,
+                ..EditSettings::default()
+            },
+            Path::new("out.m4a"),
+        );
+        assert!(double(&silent, ("-i", "anullsrc=r=48000:cl=mono")));
+
+        let custom = audio_args(
+            Path::new("visual.mp4"),
+            "mp4",
+            "video/mp4",
+            Some(Path::new("audio.mp3")),
+            3.0,
+            &EditSettings {
+                audio_start: 1.5,
+                volume: 0.5,
+                ..EditSettings::default()
+            },
+            Path::new("out.m4a"),
+        );
+        assert!(double(&custom, ("-ss", "1.500")));
+        assert!(double(&custom, ("-i", "audio.mp3")));
+        assert!(double(&custom, ("-af", "volume=0.500,apad")));
+
+        let embedded = audio_args(
+            Path::new("visual.mp4"),
+            "mp4",
+            "video/mp4",
+            None,
+            3.0,
+            &EditSettings {
+                start: 0.5,
+                audio_start: 0.25,
+                volume: 1.5,
+                ..EditSettings::default()
+            },
+            Path::new("out.m4a"),
+        );
+        assert!(double(&embedded, ("-ss", "0.500")));
+        assert!(double(
+            &embedded,
+            (
+                "-af",
+                "atrim=start=0.250,asetpts=PTS-STARTPTS,volume=1.500,apad"
+            )
+        ));
+
+        let image = audio_args(
+            Path::new("visual.png"),
+            "png",
+            "image/png",
+            None,
+            3.0,
+            &EditSettings::default(),
+            Path::new("out.m4a"),
+        );
+        assert!(double(&image, ("-i", "anullsrc=r=48000:cl=mono")));
+    }
+
+    #[test]
+    fn quality_candidates_start_with_the_request_and_fall_back_lower() {
+        let high = quality_candidates(&EditSettings {
+            side: 512,
+            fps: 15,
+            quality: 78,
+            ..EditSettings::default()
+        });
+        assert_eq!(high[0], (512, 15, 78));
+        assert!(high.contains(&(512, 12, 62)));
+        assert!(high.contains(&(384, 10, 55)));
+        assert!(high.last().is_some_and(|preset| preset.0 <= 512));
+
+        let compact = quality_candidates(&EditSettings {
+            side: 256,
+            fps: 10,
+            quality: 45,
+            ..EditSettings::default()
+        });
+        assert_eq!(compact[0], (256, 10, 45));
+        assert!(compact.iter().all(|preset| preset.0 <= 256));
+    }
+
+    #[test]
+    fn ffmpeg_conversion_applies_the_editor_edits() {
+        let probe = Command::new("ffmpeg").arg("-version").output();
+        if !probe.is_ok_and(|output| output.status.success()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.mp4");
+        let generated = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x240:rate=10:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=2",
+                "-c:v",
+                "mpeg4",
+                "-q:v",
+                "5",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&source)
+            .status();
+        if !generated.is_ok_and(|status| status.success()) {
+            return;
+        }
+        let visual = fs::read(&source).unwrap();
+        let job = ConversionJob {
+            id: "edit-test".into(),
+            visual_name: "source.mp4".into(),
+            visual_mime: "video/mp4".into(),
+            visual,
+            audio_name: None,
+            audio_mime: None,
+            audio: Vec::new(),
+            seconds: 1.0,
+            pack: String::new(),
+            author: String::new(),
+            edit: EditSettings {
+                start: 0.5,
+                crop_x: 0.25,
+                crop_y: 0.75,
+                zoom: 2.0,
+                audio_start: 0.25,
+                volume: 0.5,
+                mute: false,
+                side: 256,
+                fps: 10,
+                quality: 50,
+            },
+            started_at: Instant::now(),
+        };
+        let media = convert(&job).unwrap();
+        assert_eq!(media.seconds, 1.0);
+        assert_eq!(media.mime, "audio/m4a");
+        let webp = decode_base64(&media.webp_base64).unwrap();
+        let audio = decode_base64(&media.ogg_base64).unwrap();
+        assert_eq!(&webp[..4], b"RIFF");
+        assert_eq!(&webp[8..12], b"WEBP");
+        assert!(webp.len() <= MAX_STICKER_BYTES);
+        assert!(!audio.is_empty());
+        assert!(audio.len() <= MAX_AUDIO_BYTES);
     }
 
     #[test]
@@ -615,6 +1128,7 @@ mod tests {
             seconds: 1.0,
             pack: String::new(),
             author: String::new(),
+            edit: EditSettings::default(),
         }));
         let mut job = jobs.finish("x1").unwrap();
         job.id = "../escape".to_string();

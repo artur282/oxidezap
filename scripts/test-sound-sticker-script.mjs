@@ -69,4 +69,56 @@ assert.equal(new DataView(last.buffer, last.byteOffset, last.byteLength).getBigI
 const binary = new Uint8Array([0, 1, 2, 250, 251, 255]);
 assert.equal(api.bytesToBase64(binary), 'AAEC+vv/');
 
+// Editor helpers: square crop math, request clamping and defaults.
+const geometry = (width, height, zoom, x, y) => {
+  const rect = api.cropGeometry(width, height, zoom, x, y);
+  return { x: rect.x, y: rect.y, size: rect.size };
+};
+assert.deepEqual(geometry(640, 360, 1, 0.5, 0.5), { x: 140, y: 0, size: 360 });
+assert.deepEqual(geometry(640, 360, 2, 0, 1), { x: 0, y: 180, size: 180 });
+assert.deepEqual(geometry(100, 200, 4, 9, -3), { x: 75, y: 0, size: 25 });
+
+const defaults = api.normalizeEditRequest({});
+assert.equal(defaults.start, 0);
+assert.equal(defaults.duration, 10);
+assert.equal(defaults.cropX, 0.5);
+assert.equal(defaults.zoom, 1);
+assert.equal(defaults.volume, 1);
+assert.equal(defaults.side, 512);
+assert.equal(defaults.fps, 12);
+assert.equal(defaults.quality, 62);
+assert.equal(defaults.mute, false);
+
+const clamped = api.normalizeEditRequest({
+  start: -4, duration: 999, crop: { x: 2, y: -1, zoom: 9 }, audioStart: -2,
+  volume: 8, mute: 1, preset: 'high', side: 9999, fps: 0, quality: 300,
+});
+assert.equal(clamped.start, 0);
+assert.equal(clamped.duration, 60);
+assert.equal(clamped.cropX, 1);
+assert.equal(clamped.cropY, 0);
+assert.equal(clamped.zoom, 4);
+assert.equal(clamped.audioStart, 0);
+assert.equal(clamped.volume, 2);
+assert.equal(clamped.mute, true);
+assert.equal(clamped.side, 512);
+assert.equal(clamped.fps, 1);
+assert.equal(clamped.quality, 100);
+
+const preset = api.normalizeEditRequest({ preset: 'compact' });
+assert.equal(preset.side, 384);
+assert.equal(preset.fps, 10);
+assert.equal(preset.quality, 50);
+
+const override = api.normalizeEditRequest({ cropX: 0.25, cropY: 0.75, zoom: 1.5, volume: 0.5 });
+assert.equal(override.cropX, 0.25);
+assert.equal(override.cropY, 0.75);
+assert.equal(override.zoom, 1.5);
+assert.equal(override.volume, 0.5);
+
+assert.equal(api.fmtTime(0), '0:00.0');
+assert.equal(api.fmtTime(65.25), '1:05.3');
+assert.equal(api.clamp(Number.NaN, 1, 4), 1);
+assert.equal(api.clamp(10, 1, 4), 4);
+
 console.log('sound sticker script: all format tests passed');

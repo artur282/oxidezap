@@ -1930,7 +1930,15 @@ fn connect_sound_sticker_script(
                 ),
             },
             sound_stickers::PageMessage::ConvertBegin {
-                id, visual_name, visual_mime, audio_name, audio_mime, seconds, pack, author,
+                id,
+                visual_name,
+                visual_mime,
+                audio_name,
+                audio_mime,
+                seconds,
+                pack,
+                author,
+                edit,
             } => {
                 let job_id = id.clone();
                 let accepted = jobs.borrow_mut().begin(sound_stickers::ConversionJobInput {
@@ -1942,6 +1950,7 @@ fn connect_sound_sticker_script(
                     seconds,
                     pack,
                     author,
+                    edit,
                 });
                 if accepted {
                     info!(account_id = %script_account, id = %id, "sound sticker conversion started");
