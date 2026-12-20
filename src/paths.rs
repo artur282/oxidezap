@@ -1,4 +1,5 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -39,25 +40,40 @@ pub fn private_user_temp_dir(name: &str) -> Result<PathBuf> {
 
 /// Testable variant of [`private_user_temp_dir`] rooted at `parent`.
 pub fn private_user_temp_dir_in(parent: &Path, name: &str) -> Result<PathBuf> {
-    let uid = unsafe { libc::getuid() };
-    let path = parent.join(format!("{name}-{uid}"));
-    match fs::DirBuilder::new().mode(PRIVATE_DIR_MODE).create(&path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => {
-            return Err(error).with_context(|| format!("could not create {}", path.display()));
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::getuid() };
+        let path = parent.join(format!("{name}-{uid}"));
+        match fs::DirBuilder::new().mode(PRIVATE_DIR_MODE).create(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("could not create {}", path.display()));
+            }
         }
+        let metadata = fs::symlink_metadata(&path)
+            .with_context(|| format!("could not inspect {}", path.display()))?;
+        if !metadata.file_type().is_dir() || metadata.uid() != uid {
+            anyhow::bail!("refusing unsafe private temp directory {}", path.display());
+        }
+        if metadata.permissions().mode() & 0o777 != PRIVATE_DIR_MODE {
+            fs::set_permissions(&path, fs::Permissions::from_mode(PRIVATE_DIR_MODE))
+                .with_context(|| format!("could not restrict {}", path.display()))?;
+        }
+        Ok(path)
     }
-    let metadata = fs::symlink_metadata(&path)
-        .with_context(|| format!("could not inspect {}", path.display()))?;
-    if !metadata.file_type().is_dir() || metadata.uid() != uid {
-        anyhow::bail!("refusing unsafe private temp directory {}", path.display());
+    #[cfg(not(unix))]
+    {
+        let path = parent.join(name);
+        fs::create_dir_all(&path)
+            .with_context(|| format!("could not create {}", path.display()))?;
+        let metadata = fs::symlink_metadata(&path)
+            .with_context(|| format!("could not inspect {}", path.display()))?;
+        if !metadata.file_type().is_dir() {
+            anyhow::bail!("refusing unsafe private temp directory {}", path.display());
+        }
+        Ok(path)
     }
-    if metadata.permissions().mode() & 0o777 != PRIVATE_DIR_MODE {
-        fs::set_permissions(&path, fs::Permissions::from_mode(PRIVATE_DIR_MODE))
-            .with_context(|| format!("could not restrict {}", path.display()))?;
-    }
-    Ok(path)
 }
 
 /// Restrict an existing file to `0600` on Unix. Missing paths and symlinks are
@@ -238,28 +254,40 @@ impl Paths {
             .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
             .unwrap_or_else(|| home.join("Downloads"));
 
-        let uid = unsafe { libc::getuid() };
-        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|dir| {
-                fs::symlink_metadata(dir).is_ok_and(|metadata| {
-                    metadata.file_type().is_dir()
-                        && metadata.uid() == uid
-                        && metadata.permissions().mode() & 0o077 == 0
-                })
-            });
-        let (socket_file, lock_file) = match runtime_dir {
-            Some(runtime_dir) => (
+        #[cfg(windows)]
+        let (socket_file, lock_file) = {
+            let runtime_dir = std::env::temp_dir();
+            let uid: u32 = 0;
+            (
                 runtime_dir.join(format!("{APP_ID}-{uid}.sock")),
                 runtime_dir.join(format!("{APP_ID}-{uid}.lock")),
-            ),
-            None => {
-                let runtime_dir = private_user_temp_dir(APP_ID)
-                    .context("could not prepare a private runtime directory")?;
-                (
-                    runtime_dir.join("instance.sock"),
-                    runtime_dir.join("instance.lock"),
-                )
+            )
+        };
+        #[cfg(not(windows))]
+        let (socket_file, lock_file) = {
+            let uid = unsafe { libc::getuid() };
+            let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+                .map(PathBuf::from)
+                .filter(|dir| {
+                    fs::symlink_metadata(dir).is_ok_and(|metadata| {
+                        metadata.file_type().is_dir()
+                            && metadata.uid() == uid
+                            && metadata.permissions().mode() & 0o077 == 0
+                    })
+                });
+            match runtime_dir {
+                Some(runtime_dir) => (
+                    runtime_dir.join(format!("{APP_ID}-{uid}.sock")),
+                    runtime_dir.join(format!("{APP_ID}-{uid}.lock")),
+                ),
+                None => {
+                    let runtime_dir = private_user_temp_dir(APP_ID)
+                        .context("could not prepare a private runtime directory")?;
+                    (
+                        runtime_dir.join("instance.sock"),
+                        runtime_dir.join("instance.lock"),
+                    )
+                }
             }
         };
 

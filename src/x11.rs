@@ -10,9 +10,10 @@
 use anyhow::{Context, Result};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::randr::ConnectionExt as _;
+pub use x11rb::protocol::xproto::Window;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask,
-    MapState, PropMode, StackMode, Window,
+    MapState, PropMode, StackMode,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;

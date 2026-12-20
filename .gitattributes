@@ -1,0 +1,15 @@
+# Normalize line endings so source-scanning tests (i18n) and builds behave
+# identically on Linux and Windows.
+* text=auto eol=lf
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.svg text
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary

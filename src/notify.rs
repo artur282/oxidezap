@@ -3,6 +3,7 @@ use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use crossbeam_channel::{Sender, unbounded};
+#[cfg(target_os = "linux")]
 use notify_rust::Hint;
 use tracing::warn;
 
@@ -281,7 +282,10 @@ fn apply_sound_preference(notification: &mut notify_rust::Notification, sound: b
     if sound {
         notification.sound_name(SYSTEM_SOUND);
     } else {
+        #[cfg(target_os = "linux")]
         notification.hint(Hint::SuppressSound(true));
+        #[cfg(not(target_os = "linux"))]
+        { /* no notify-rust hint API on Windows; sound off = don't request sound */ }
     }
 }
 
@@ -318,6 +322,7 @@ mod tests {
         assert!(!notifications_allowed(&settings, now));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn plain_notifications_keep_their_default_sound_behavior() {
         let notification = build("Download complete", "file", None);
@@ -327,6 +332,8 @@ mod tests {
         )));
     }
 
+    // freedesktop sound hints only exist on the Linux notify-rust backend.
+    #[cfg(target_os = "linux")]
     #[test]
     fn sound_preference_maps_to_notification_hints() {
         let mut audible = notify_rust::Notification::new();

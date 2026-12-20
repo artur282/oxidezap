@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -129,7 +130,12 @@ impl InstallEnvironment {
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from),
             flatpak: std::env::var_os("FLATPAK_ID").is_some(),
+            // The release workflow only publishes Linux tarballs/AppImages;
+            // never replace a Windows executable with one of those assets.
+            #[cfg(target_os = "linux")]
             executable: std::env::current_exe().ok(),
+            #[cfg(not(target_os = "linux"))]
+            executable: None,
             architecture: std::env::consts::ARCH.to_string(),
         }
     }
@@ -974,15 +980,22 @@ fn with_temp_executable(
     let directory = destination.parent().ok_or(InstallFailure::Install)?;
     let temporary = directory.join(format!(".oxidezap-update-{}", Uuid::new_v4()));
     let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true).mode(0o755);
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        options.mode(0o755);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
     let mut file = options
         .open(&temporary)
         .map_err(|_| InstallFailure::Install)?;
     let result = write(&mut file)
         .and_then(|()| {
-            file.set_permissions(fs::Permissions::from_mode(0o755))
-                .map_err(|_| InstallFailure::Install)?;
+            #[cfg(unix)]
+            {
+                file.set_permissions(fs::Permissions::from_mode(0o755))
+                    .map_err(|_| InstallFailure::Install)?;
+            }
             file.sync_all().map_err(|_| InstallFailure::Install)
         })
         .and_then(|()| {
@@ -1182,13 +1195,13 @@ fn wget_to(url: &str, destination: &Path) -> Option<()> {
         .ok()?;
     let mut stdout = child.stdout.take()?;
     let copied = (|| -> Option<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(destination)
-            .ok()?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            options.mode(0o600);
+        }
+        let mut file = options.open(destination).ok()?;
         let total = copy_bounded(&mut stdout, &mut file, MAX_ASSET_BYTES).ok()?;
         (total > 0).then_some(())
     })();
@@ -1719,8 +1732,12 @@ mod tests {
         write_executable(&target, b"\x7fELFnew").unwrap();
 
         assert_eq!(std::fs::read(&target).unwrap(), b"\x7fELFnew");
-        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o755);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
         let entries: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
@@ -1752,12 +1769,16 @@ mod tests {
         std::fs::write(&destination, b"old").unwrap();
         extract_binary_to_executable(&archive, stem, &destination).unwrap();
         assert_eq!(std::fs::read(&destination).unwrap(), payload);
-        let mode = std::fs::metadata(&destination)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o755);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&destination)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o755);
+        }
         let entries: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())

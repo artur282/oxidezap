@@ -3,13 +3,14 @@ name = "oxidezap"
 version = "1.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "A lightweight, native WhatsApp Web desktop client for Linux, built with Rust and GPUI."
+build = "build.rs"
+description = "A lightweight, native WhatsApp Web desktop client for Linux and Windows, built with Rust and GPUI."
 license = "MIT"
 repository = "https://github.com/artur282/oxidezap"
 homepage = "https://github.com/artur282/oxidezap"
 documentation = "https://github.com/artur282/oxidezap#readme"
 readme = "README.md"
-keywords = ["whatsapp", "gpui", "linux", "desktop", "webkitgtk"]
+keywords = ["whatsapp", "gpui", "linux", "windows", "desktop"]
 categories = ["gui", "desktop"]
 publish = false
 
@@ -23,18 +24,13 @@ argon2 = "0.6"
 base64 = "0.23"
 crossbeam-channel = "0.5"
 directories = "6"
-gdkx11 = "0.18"
-glib = "0.18"
-gpui = { package = "gpui-fast", version = "0.1.15", default-features = false, features = ["x11"] }
-gpui_platform = { package = "gpui-fast-platform", version = "0.1.15", default-features = false, features = ["x11"] }
-gtk = "0.18"
 image = { version = "0.25", default-features = false, features = ["png"] }
 include_dir = "0.7"
-ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
-libc = "0.2.183"
+keyring = "4.2.0"
 minisign-verify = "0.3.2"
 notify-rust = "4"
 open = "5"
+percent-encoding = "2"
 raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
@@ -46,10 +42,58 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-segmentation = "1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.183"
+
+# Linux native UI + WebKitGTK/X11 integration.
+[target.'cfg(target_os = "linux")'.dependencies]
+gdkx11 = "0.18"
+glib = "0.18"
+gpui = { package = "gpui-fast", version = "0.1.15", default-features = false, features = ["x11"] }
+gpui_platform = { package = "gpui-fast-platform", version = "0.1.15", default-features = false, features = ["x11"] }
+gtk = "0.18"
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 webkit2gtk = { version = "2.0.2", features = ["v2_40"] }
 x11rb = { version = "0.14", features = ["randr", "screensaver"] }
 zbus = "5"
-keyring = "4.2.0"
+
+# Non-Linux GPUI backends (Win32 on Windows). The X11 feature must stay off.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+gpui = { package = "gpui-fast", version = "0.1.15", default-features = false }
+gpui_platform = { package = "gpui-fast-platform", version = "0.1.15", default-features = false }
+
+# Windows webview backend: WebView2 (wry) embedded as a child of each GPUI
+# window. wry is pinned to 0.57.x so it does not drag a second webkit2gtk-sys
+# into Linux dependency resolution.
+[target.'cfg(windows)'.dependencies]
+wry = "=0.57.0"
+webview2-com = "0.39"
+windows = { version = "0.62", features = [
+    "Win32_System_Com",
+    "Win32_UI_Controls",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-sys = { version = "0.60", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [dev-dependencies]
 tempfile = "3"

@@ -264,7 +264,46 @@ impl Render for AccountWindow {
                 self.composition_size = Some(size);
                 let account_id = self.account_id.clone();
                 self.model.update(cx, |model, cx| {
-                    model.set_embedded_bounds(&account_id, size.0, size.1, cx);
+                    model.set_embedded_bounds(
+                        &account_id,
+                        size.0,
+                        size.1,
+                        window.scale_factor(),
+                        cx,
+                    );
+                });
+            }
+        }
+        // On Windows the WebView2 view is a child HWND of this window, so the
+        // content area must be reported whenever it changes. Linux positions
+        // its GTK overlay from the X11 window tree instead.
+        #[cfg(not(target_os = "linux"))]
+        {
+            // GPUI reports the Windows viewport in physical pixels while the
+            // titlebar and margins are logical. Convert them so a HiDPI
+            // display cannot put the webview on top of the titlebar.
+            let viewport = window.viewport_size();
+            let scale = window.scale_factor();
+            let margin = (crate::webview::OVERLAY_MARGIN * scale).round().max(1.0) as i32;
+            let titlebar = (TITLEBAR_HEIGHT * scale).round().max(1.0) as i32;
+            let width = (f32::from(viewport.width) - (margin * 2) as f32)
+                .round()
+                .max(1.0) as i32;
+            let height = (f32::from(viewport.height) - titlebar as f32 - margin as f32)
+                .round()
+                .max(1.0) as i32;
+            let size = (width, height);
+            if self.composition_size != Some(size) {
+                self.composition_size = Some(size);
+                let account_id = self.account_id.clone();
+                self.model.update(cx, |model, cx| {
+                    model.set_embedded_bounds(
+                        &account_id,
+                        width,
+                        height,
+                        window.scale_factor(),
+                        cx,
+                    );
                 });
             }
         }
@@ -433,24 +472,30 @@ impl Render for AccountWindow {
                             .flex()
                             .items_center()
                             .h_full()
-                            .child(titlebar_button(
-                                "account-command-palette",
-                                ICON_PALETTE,t!("Command palette (Ctrl+K)"),
-                                theme,
-                                false,
-                                cx.listener(|this, _event, window, cx| {
-                                    this.open_palette(window, cx);
-                                }),
-                            ))
-                            .child(button(
-                                "account-pin",
-                                "Pin",
-                                theme,
-                                always_on_top,
-                                cx.listener(|this, _event, _window, cx| {
-                                    this.toggle_always_on_top(cx);
-                                }),
-                            ))
+                            // Mini mode has a very narrow titlebar; keep only
+                            // the controls needed to leave it and configure the
+                            // app.
+                            .when(!mini_mode, |element| {
+                                element
+                                    .child(titlebar_button(
+                                        "account-command-palette",
+                                        ICON_PALETTE,t!("Command palette (Ctrl+K)"),
+                                        theme,
+                                        false,
+                                        cx.listener(|this, _event, window, cx| {
+                                            this.open_palette(window, cx);
+                                        }),
+                                    ))
+                                    .child(button(
+                                        "account-pin",
+                                        "Pin",
+                                        theme,
+                                        always_on_top,
+                                        cx.listener(|this, _event, _window, cx| {
+                                            this.toggle_always_on_top(cx);
+                                        }),
+                                    ))
+                            })
                             .child(button(
                                 "account-mini",
                                 "Mini",
@@ -470,33 +515,36 @@ impl Render for AccountWindow {
                                     this.open_settings(cx);
                                 }),
                             ))
-                            .child(titlebar_button(
-                                "account-lock",
-                                ICON_LOCK,t!("Lock"),
-                                theme,
-                                false,
-                                cx.listener(|this, _event, _window, cx| {
-                                    this.lock(cx);
-                                }),
-                            ))
-                            .child(titlebar_button(
-                                "account-minimize",
-                                ICON_MINUS,t!("Minimize"),
-                                theme,
-                                false,
-                                cx.listener(|_this, _event, window, _cx| {
-                                    window.minimize_window();
-                                }),
-                            ))
-                            .child(titlebar_button(
-                                "account-maximize",
-                                ICON_SQUARE,t!("Maximize"),
-                                theme,
-                                false,
-                                cx.listener(|_this, _event, window, _cx| {
-                                    window.zoom_window();
-                                }),
-                            ))
+                            .when(!mini_mode, |element| {
+                                element
+                                    .child(titlebar_button(
+                                        "account-lock",
+                                        ICON_LOCK,t!("Lock"),
+                                        theme,
+                                        false,
+                                        cx.listener(|this, _event, _window, cx| {
+                                            this.lock(cx);
+                                        }),
+                                    ))
+                                    .child(titlebar_button(
+                                        "account-minimize",
+                                        ICON_MINUS,t!("Minimize"),
+                                        theme,
+                                        false,
+                                        cx.listener(|_this, _event, window, _cx| {
+                                            window.minimize_window();
+                                        }),
+                                    ))
+                                    .child(titlebar_button(
+                                        "account-maximize",
+                                        ICON_SQUARE,t!("Maximize"),
+                                        theme,
+                                        false,
+                                        cx.listener(|_this, _event, window, _cx| {
+                                            window.zoom_window();
+                                        }),
+                                    ))
+                            })
                             .child(titlebar_button(
                                 "account-close",
                                 ICON_X,t!("Close"),

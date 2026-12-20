@@ -17,8 +17,11 @@ use gpui::{
     WindowOptions, point, prelude::*, px, size,
 };
 use tracing::{debug, error, info, warn};
+#[cfg(target_os = "linux")]
 use zbus::MatchRule;
+#[cfg(target_os = "linux")]
 use zbus::blocking::MessageIterator;
+#[cfg(target_os = "linux")]
 use zbus::message::Type as MessageType;
 
 use crate::autostart;
@@ -58,9 +61,11 @@ use crate::ui::settings_window::SettingsWindow;
 use crate::updates::{self, InstallEnvironment, InstallState, UpdateState};
 use crate::webview::{
     ConnectionState as BrowserConnectionState, GtkCommand, GtkEvent, GtkHandle, LoadState,
-    OVERLAY_MARGIN, TITLEBAR_HEIGHT, WHATSAPP_URL,
+    WHATSAPP_URL,
 };
-use crate::x11::{WindowInfo, X11, select_account_window};
+#[cfg(target_os = "linux")]
+use crate::webview::{OVERLAY_MARGIN, TITLEBAR_HEIGHT};
+use crate::x11::{Window as PlatformWindow, WindowInfo, X11, select_account_window};
 
 use self::downloads::{
     DownloadLayout, DownloadManager, DownloadRecord, DownloadStatus, DownloadWriter, now_millis,
@@ -191,9 +196,21 @@ fn monitor_areas(randr: Vec<MonitorArea>, cx: &App) -> Vec<MonitorArea> {
 /// Sends an EWMH `_NET_WM_STATE` client message to add or remove up to two
 /// states. It is used for always-on-top and to leave maximized mode before a
 /// mini window is resized.
+#[cfg(not(target_os = "linux"))]
+fn set_wm_state(
+    _x11: &X11,
+    _window: PlatformWindow,
+    _enabled: bool,
+    _first: &[u8],
+    _second: Option<&[u8]>,
+) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn set_wm_state(
     x11: &X11,
-    window: u32,
+    window: PlatformWindow,
     enabled: bool,
     first: &[u8],
     second: Option<&[u8]>,
@@ -226,11 +243,11 @@ fn set_wm_state(
     Ok(())
 }
 
-fn set_always_on_top_state(x11: &X11, window: u32, enabled: bool) -> Result<()> {
+fn set_always_on_top_state(x11: &X11, window: PlatformWindow, enabled: bool) -> Result<()> {
     set_wm_state(x11, window, enabled, b"_NET_WM_STATE_ABOVE", None)
 }
 
-fn leave_maximized_state(x11: &X11, window: u32) -> Result<()> {
+fn leave_maximized_state(x11: &X11, window: PlatformWindow) -> Result<()> {
     set_wm_state(
         x11,
         window,
@@ -240,7 +257,18 @@ fn leave_maximized_state(x11: &X11, window: u32) -> Result<()> {
     )
 }
 
-fn set_window_min_size(x11: &X11, window: u32, width: f32, height: f32) -> Result<()> {
+#[cfg(not(target_os = "linux"))]
+fn set_window_min_size(
+    _x11: &X11,
+    _window: PlatformWindow,
+    _width: f32,
+    _height: f32,
+) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn set_window_min_size(x11: &X11, window: PlatformWindow, width: f32, height: f32) -> Result<()> {
     use x11rb::connection::Connection as _;
     use x11rb::properties::WmSizeHints;
 
@@ -403,6 +431,10 @@ fn spawn_lock_watcher(name: &str, tx: Sender<SystemLockEvent>, watch: fn(Sender<
 /// Watches `org.freedesktop.login1.Manager.PrepareForSleep` on the system bus.
 /// Both edges lock: the pre-sleep signal may arrive while the UI is already
 /// frozen, and the resume signal guarantees the lock is active after waking.
+#[cfg(not(target_os = "linux"))]
+fn watch_logind(_tx: Sender<SystemLockEvent>) {}
+
+#[cfg(target_os = "linux")]
 fn watch_logind(tx: Sender<SystemLockEvent>) {
     let connection = match zbus::blocking::Connection::system() {
         Ok(connection) => connection,
@@ -448,6 +480,10 @@ fn watch_logind(tx: Sender<SystemLockEvent>) {
 /// Watches `ActiveChanged` signals from any desktop ScreenSaver interface.
 /// GNOME, KDE, Cinnamon, MATE, and XFCE expose different names, so the
 /// interface name is matched by suffix instead of assuming one desktop.
+#[cfg(not(target_os = "linux"))]
+fn watch_screen_saver(_tx: Sender<SystemLockEvent>) {}
+
+#[cfg(target_os = "linux")]
 fn watch_screen_saver(tx: Sender<SystemLockEvent>) {
     let connection = match zbus::blocking::Connection::session() {
         Ok(connection) => connection,
@@ -1179,7 +1215,7 @@ pub struct AppModel {
     badge: Badge,
     instance_listener: Option<InstanceListener>,
     account_windows: HashMap<String, WindowHandle<AccountWindow>>,
-    account_xids: HashMap<String, u32>,
+    account_xids: HashMap<String, PlatformWindow>,
     composition_xids: HashMap<String, u32>,
     /// Desired page focus per account. GPUI window activation mirrors the real
     /// X11 foreground state to the embedded GTK view, whose foreign GdkWindow
@@ -1236,7 +1272,7 @@ pub struct AppModel {
     update_check_running: bool,
     /// Held after a restart request so the replacement process waits for this
     /// one to exit before it touches the single-instance lock.
-    restart_guard: Option<std::os::unix::net::UnixStream>,
+    restart_guard: Option<RestartGuard>,
     last_idle_check: Instant,
     last_scale_check: Instant,
     last_dnd_check: Instant,
@@ -1477,6 +1513,7 @@ impl AppModel {
         }
 
         self.apply_hotkeys();
+        self.apply_webview_themes();
         if let Some(account_id) = self.settings.active_account_id() {
             self.open_account_window(&account_id, cx);
         }
@@ -1579,9 +1616,11 @@ impl AppModel {
         account_id: &str,
         width: i32,
         height: i32,
+        scale: f32,
         _cx: &mut Context<Self>,
     ) {
-        self.gtk.set_embedded_bounds(account_id, width, height);
+        self.gtk
+            .set_embedded_bounds(account_id, width, height, scale);
     }
 
     pub fn account_theme(&self, account_id: &str, window: &Window) -> Theme {
@@ -1840,6 +1879,9 @@ impl AppModel {
             self.focus_account_content(&account_id);
         }
 
+        // The smoke test verifies X11/WebKit overlay geometry, which has no
+        // Windows equivalent (the WebView2 view is a real child window).
+        #[cfg(target_os = "linux")]
         if self.smoke.is_some() {
             self.poll_smoke(cx);
         }
@@ -2233,7 +2275,7 @@ impl AppModel {
 
     /// Applies the persisted window modes after the GPUI window is tagged. Until
     /// then there is no X11 id to configure, so the modes wait for this call.
-    fn apply_window_modes(&self, account_id: &str, xid: u32) {
+    fn apply_window_modes(&self, account_id: &str, xid: PlatformWindow) {
         let Some(account) = self.settings.account(account_id) else {
             return;
         };
@@ -2318,6 +2360,10 @@ impl AppModel {
                 }
                 self.configure_window(account_id, &mini);
             }
+            // Windows resizes the native window through `configure_window`
+            // above; `Window::resize` would race the Win32 restore and trigger
+            // GPUI re-entrancy errors. Linux keeps the GPUI path.
+            #[cfg(target_os = "linux")]
             if let Some(handle) = handle {
                 let _ = handle.update(cx, |_, window, _| {
                     window.resize(size(px(mini.width), px(mini.height)));
@@ -2337,6 +2383,7 @@ impl AppModel {
                 }
                 self.configure_window(account_id, &restore);
             }
+            #[cfg(target_os = "linux")]
             if let Some(handle) = handle {
                 let _ = handle.update(cx, |_, window, _| {
                     window.resize(size(px(restore.width), px(restore.height)));
@@ -3443,7 +3490,7 @@ impl AppModel {
         account: Account,
         handle: WindowHandle<AccountWindow>,
         html: Option<String>,
-        known_windows: Vec<u32>,
+        known_windows: Vec<PlatformWindow>,
         cx: &mut Context<Self>,
     ) {
         self.account_windows.insert(account.id.clone(), handle);
@@ -3454,6 +3501,18 @@ impl AppModel {
             .update(cx, |_, window, _| window.scale_factor())
             .unwrap_or(1.0);
         self.scales.insert(account.id.clone(), scale);
+
+        // The webview is hosted as a Win32 child of this GPUI window, so the
+        // native handle must be known before `send_create` runs. Linux keeps
+        // discovering the X11 id from the window tree inside `try_tag_account`.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let native = handle.update(cx, |_, window, _| crate::x11::native_window(window));
+            if let Ok(Some(native)) = native {
+                self.account_xids.insert(account.id.clone(), native);
+                self.apply_window_modes(&account.id, native);
+            }
+        }
 
         let title = account_window_title(&account.name);
         match self.try_tag_account(&account.id, &title, &known_windows) {
@@ -3762,6 +3821,15 @@ impl AppModel {
     /// Returns keyboard focus to the WebKit overlay that sits above the account
     /// window. The overlay is a separate top-level X11 window, so activating the
     /// GPUI wrapper alone would leave typing in the native shell.
+    #[cfg(not(target_os = "linux"))]
+    fn focus_account_content(&mut self, account_id: &str) {
+        if self.hidden_accounts.contains(account_id) {
+            return;
+        }
+        self.set_content_focus(account_id, true);
+    }
+
+    #[cfg(target_os = "linux")]
     fn focus_account_content(&mut self, account_id: &str) {
         if self.hidden_accounts.contains(account_id) {
             return;
@@ -3784,6 +3852,7 @@ impl AppModel {
         let _ = self.x11.conn.flush();
     }
 
+    #[cfg(target_os = "linux")]
     fn find_account_content(&self, parent: u32) -> Option<u32> {
         use x11rb::protocol::xproto::ConnectionExt as _;
         let tree = self.x11.conn.query_tree(self.x11.root).ok()?.reply().ok()?;
@@ -3808,6 +3877,7 @@ impl AppModel {
     /// Finds the WebKit overlay for a parent window. Reparenting window managers
     /// keep the client under a frame, so the transient hint is checked on the
     /// root child and on one level of children.
+    #[cfg(target_os = "linux")]
     fn content_window(&self, window: u32, parent: u32) -> Option<u32> {
         if self.x11.transient_for(window) == Some(parent)
             && self.x11.title_of(window).as_deref() == Some("OxideZap content")
@@ -3819,6 +3889,7 @@ impl AppModel {
             .find(|child| self.x11.transient_for(*child) == Some(parent))
     }
 
+    #[cfg(target_os = "linux")]
     fn direct_children(&self, window: u32) -> Vec<u32> {
         use x11rb::protocol::xproto::ConnectionExt as _;
         self.x11
@@ -4142,7 +4213,10 @@ impl AppModel {
         self.pending_shares.remove(account_id);
         self.page_ready.remove(account_id);
 
-        if self.settings.close_to_tray {
+        // Hiding only makes sense when a tray exists to restore the window.
+        // Windows has no tray backend yet, so closing quits instead of leaving
+        // an unreachable hidden window.
+        if self.settings.close_to_tray && self.tray.is_some() {
             self.hide_account_window(account_id, cx);
             return;
         }
@@ -4767,6 +4841,7 @@ impl AppModel {
         }
         self.apply_hotkeys();
         self.gtk.set_proxy(self.settings.network.proxy.clone());
+        self.apply_webview_themes();
         self.gtk.set_appearance(self.settings.appearance.clone());
         self.gtk
             .set_accessibility(self.settings.accessibility.reduce_motion);
@@ -4802,6 +4877,16 @@ impl AppModel {
         );
         if let Some(handle) = self.settings_window {
             let _ = handle.update(cx, |_, _, cx| cx.notify());
+        }
+    }
+
+    /// Pushes the effective per-account theme to the webview backends. The
+    /// Windows WebView2 changes `prefers-color-scheme`; Linux keeps its native
+    /// shell theme and ignores this command.
+    fn apply_webview_themes(&self) {
+        for account in &self.settings.accounts {
+            self.gtk
+                .set_theme(&account.id, self.settings.effective_theme(&account.id));
         }
     }
 
@@ -4937,10 +5022,16 @@ impl AppModel {
         &mut self,
         account_id: &str,
         expected_title: &str,
-        known_windows: &[u32],
+        known_windows: &[PlatformWindow],
     ) -> Result<AccountTag> {
         if !self.account_windows.contains_key(account_id) {
             return Ok(AccountTag::Closed);
+        }
+        // Windows registers the GPUI HWND directly in `finish_open_account`, so
+        // there is no window tree to scan and the account is already tagged.
+        #[cfg(not(target_os = "linux"))]
+        if self.account_xids.contains_key(account_id) {
+            return Ok(AccountTag::Tagged);
         }
         let candidates: Vec<WindowInfo> = self
             .x11
@@ -4973,7 +5064,7 @@ impl AppModel {
         &mut self,
         account_id: &str,
         expected_title: &str,
-        known_windows: &[u32],
+        known_windows: &[PlatformWindow],
         cx: &mut Context<Self>,
     ) {
         let weak = cx.weak_entity();
@@ -5041,6 +5132,7 @@ impl AppModel {
         cx.quit();
     }
 
+    #[cfg(target_os = "linux")]
     fn poll_smoke(&mut self, cx: &mut Context<Self>) {
         let Some(smoke) = &self.smoke else {
             return;
@@ -5325,17 +5417,26 @@ fn open_account_window_deferred(model: Entity<AppModel>, account_id: String, cx:
         mini_mode = account.mini_mode,
         "opening the account window"
     );
+    #[cfg(target_os = "linux")]
     let (min_width, min_height) = if account.mini_mode {
         (MINI_MIN_WIDTH, MINI_MIN_HEIGHT)
     } else {
         (NORMAL_MIN_WIDTH, NORMAL_MIN_HEIGHT)
     };
+    // GPUI cannot change the native minimum size after creation on Windows, so
+    // allow the compact size from the start; the layout handles both modes.
+    #[cfg(not(target_os = "linux"))]
+    let (min_width, min_height) = (MINI_MIN_WIDTH, MINI_MIN_HEIGHT);
 
     let options = WindowOptions {
         window_bounds: Some(window_bounds),
         titlebar: Some(TitlebarOptions {
             title: Some(SharedString::from(account_window_title(&account.name))),
-            appears_transparent: false,
+            // On Windows an opaque titlebar keeps the native caption, which
+            // duplicates the in-window controls. A transparent titlebar makes
+            // GPUI hide the native caption so the app's own titlebar is the
+            // only one. Linux already draws its own decorations.
+            appears_transparent: cfg!(not(target_os = "linux")),
             traffic_light_position: None,
         }),
         focus: true,
@@ -5724,10 +5825,16 @@ fn relaunch_target_path(target: &Path, launcher: Option<PathBuf>) -> PathBuf {
     }
 }
 
+#[cfg(unix)]
+type RestartGuard = std::os::unix::net::UnixStream;
+#[cfg(not(unix))]
+type RestartGuard = ();
+
 /// Starts `path` once this process exits. The child inherits the read end of a
 /// pipe, and the caller keeps the write end open until the process ends, so the
 /// replacement never races the single-instance lock owned by the old process.
-fn relaunch_after_exit(path: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
+#[cfg(unix)]
+fn relaunch_after_exit(path: &Path) -> std::io::Result<RestartGuard> {
     use std::os::unix::net::UnixStream;
     use std::process::Stdio;
 
@@ -5742,6 +5849,14 @@ fn relaunch_after_exit(path: &Path) -> std::io::Result<std::os::unix::net::UnixS
         .stderr(Stdio::null())
         .spawn()?;
     Ok(writer)
+}
+
+#[cfg(not(unix))]
+fn relaunch_after_exit(_path: &Path) -> std::io::Result<RestartGuard> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "in-place update restart is not supported on Windows",
+    ))
 }
 
 fn single_line(value: &str) -> String {

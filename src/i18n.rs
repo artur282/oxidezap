@@ -3537,6 +3537,7 @@ mod tests {
             include_str!("notify.rs"),
             include_str!("settings.rs"),
             include_str!("tray.rs"),
+            include_str!("tray_windows.rs"),
         ];
 
         let mut used: Vec<String> = DYNAMIC_KEYS.iter().map(|key| key.to_string()).collect();
@@ -3572,6 +3573,10 @@ mod tests {
     }
 
     fn scanned_keys(source: &str) -> Vec<String> {
+        // `include_str!` embeds the checkout's line endings. A CRLF checkout
+        // must produce the same keys as an LF one, so normalize first.
+        let normalized = source.replace("\r\n", "\n");
+        let source = normalized.as_str();
         let mut keys = Vec::new();
         let markers = [concat!("t", "!("), concat!("tr", "!("), concat!("tn", "!(")];
         for marker in markers {

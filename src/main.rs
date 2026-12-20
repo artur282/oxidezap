@@ -1,10 +1,23 @@
+// A release Windows build is a GUI application: double-clicking it must not
+// open a console window. CLI invocations still work because `main` attaches to
+// the parent terminal when one exists.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 #[macro_use]
 mod i18n;
 mod app;
 mod assets;
 mod autostart;
+#[cfg(target_os = "linux")]
+mod badge;
+#[cfg(not(target_os = "linux"))]
+#[path = "badge_windows.rs"]
 mod badge;
 mod diagnostics;
+#[cfg(target_os = "linux")]
+mod hotkey;
+#[cfg(not(target_os = "linux"))]
+#[path = "hotkey_windows.rs"]
 mod hotkey;
 mod links;
 mod lock;
@@ -16,12 +29,29 @@ mod shortcut;
 mod single_instance;
 mod sound_stickers;
 mod theme;
+#[cfg(target_os = "linux")]
 mod tray;
+#[cfg(not(target_os = "linux"))]
+#[path = "tray_windows.rs"]
+mod tray;
+
 mod ui;
 mod unread;
 mod updates;
+#[cfg(target_os = "linux")]
 mod webview;
+#[cfg(not(target_os = "linux"))]
+#[path = "webview_windows.rs"]
+mod webview;
+
+#[cfg(target_os = "linux")]
 mod x11;
+#[cfg(not(target_os = "linux"))]
+#[path = "x11_windows.rs"]
+mod x11;
+
+#[cfg(windows)]
+mod win_icon;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -288,6 +318,64 @@ impl Cli {
     }
 }
 
+/// Reconnects stdout/stderr to the terminal that launched the process, when
+/// there is one. Explorer launches have no parent console, so the GUI stays
+/// windowless; `oxidezap.exe --status` in a terminal still prints its answer.
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        SetStdHandle,
+    };
+
+    unsafe {
+        // When the parent passed a console or a pipe, keep it: redirecting to
+        // CONOUT$ would break `oxidezap --status | ...` in a terminal.
+        let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+        if !stdout.is_null() && stdout != INVALID_HANDLE_VALUE {
+            return;
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return;
+        }
+        let name: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
+        let handle = CreateFileW(
+            name.as_ptr(),
+            FILE_GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return;
+        }
+        SetStdHandle(STD_OUTPUT_HANDLE, handle);
+        SetStdHandle(STD_ERROR_HANDLE, handle);
+    }
+}
+
+/// Writes CLI output without panicking when the parent closed the pipe (for
+/// example PowerShell does not wait for GUI-subsystem processes).
+fn write_stdout(text: &str) {
+    use std::io::Write;
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(text.as_bytes());
+    let _ = stdout.flush();
+}
+
+fn write_stderr(text: &str) {
+    use std::io::Write;
+    let mut stderr = std::io::stderr();
+    let _ = stderr.write_all(text.as_bytes());
+    let _ = stderr.flush();
+}
+
 fn is_url(value: &str) -> bool {
     value.starts_with("whatsapp://")
         || value.starts_with("http://")
@@ -297,6 +385,49 @@ fn is_url(value: &str) -> bool {
 /// Converts one share CLI argument (a plain path or a `file://` URL) into a
 /// local path. URLs with another scheme are rejected: only local files can be
 /// attached.
+#[cfg(windows)]
+fn looks_like_windows_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/'))
+        || value.starts_with(r"\\")
+}
+
+#[cfg(not(windows))]
+fn looks_like_windows_path(_value: &str) -> bool {
+    false
+}
+
+/// `Url::to_file_path` on Windows requires a drive letter or UNC host, so a
+/// local `file:///tmp/...` URL would otherwise be rejected before the control
+/// character check. Keep the decoded URL path as a local path in that case.
+#[cfg(windows)]
+fn file_url_to_path(url: &url::Url) -> Option<PathBuf> {
+    let host = url.host_str().unwrap_or("");
+    // Windows would treat `file://server/share` as a UNC path; share arguments
+    // only accept local files, so remote hosts stay rejected like on Unix.
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    if let Ok(path) = url.to_file_path() {
+        return Some(path);
+    }
+    let decoded = percent_encoding::percent_decode_str(url.path())
+        .decode_utf8()
+        .ok()?;
+    if decoded.starts_with('/') {
+        return Some(PathBuf::from(decoded.into_owned()));
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn file_url_to_path(url: &url::Url) -> Option<PathBuf> {
+    url.to_file_path().ok()
+}
+
 fn parse_share_argument(value: &str) -> Result<PathBuf, String> {
     if value.is_empty() {
         return Err("--share requires a file path".to_string());
@@ -313,9 +444,9 @@ fn parse_share_argument(value: &str) -> Result<PathBuf, String> {
         if url.scheme() != "file" {
             return Err(format!("only file:// URLs can be shared: {value}"));
         }
-        url.to_file_path()
-            .map_err(|_| format!("file:// URLs must refer to a local absolute path: {value}"))?
-    } else if url::Url::parse(value).is_ok() {
+        file_url_to_path(&url)
+            .ok_or_else(|| format!("file:// URLs must refer to a local absolute path: {value}"))?
+    } else if !looks_like_windows_path(value) && url::Url::parse(value).is_ok() {
         return Err(format!("only file:// URLs can be shared: {value}"));
     } else {
         PathBuf::from(value)
@@ -332,6 +463,8 @@ fn parse_dnd(value: &str) -> Result<DndMode, String> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    attach_parent_console();
     restrict_process_umask();
 
     // WhatsApp Web's calling stack needs SharedArrayBuffer. JavaScriptCore
@@ -347,8 +480,9 @@ fn main() -> Result<()> {
     let mut cli = match Cli::parse(&args) {
         Ok(cli) => cli,
         Err(error) => {
-            eprintln!("oxidezap: {error}");
-            eprintln!("Try 'oxidezap --help' for more information.");
+            write_stderr(&format!(
+                "oxidezap: {error}\nTry 'oxidezap --help' for more information.\n"
+            ));
             std::process::exit(2);
         }
     };
@@ -357,14 +491,14 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if cli.version {
-        println!("oxidezap {}", env!("CARGO_PKG_VERSION"));
+        write_stdout(&format!("oxidezap {}\n", env!("CARGO_PKG_VERSION")));
         return Ok(());
     }
 
     let smoke = cli.smoke_test;
     let autostart = cli.autostart;
     if let Err(error) = cli.validate_share() {
-        eprintln!("oxidezap: {error}");
+        write_stderr(&format!("oxidezap: {error}\n"));
         std::process::exit(2);
     }
 
@@ -583,8 +717,7 @@ fn print_query(paths: &Paths, message: &InstanceMessage) -> Result<()> {
                 InstanceMessage::ListAccounts => app::account_list_text(&settings),
                 _ => unreachable!("print_query is only used for query messages"),
             };
-            print!("{text}");
-            std::io::stdout().flush()?;
+            write_stdout(&text);
             Ok(())
         }
         Err(ForwardError::Rejected(error)) => fail(error),
@@ -596,11 +729,10 @@ fn apply_reply(reply: InstanceReply) -> Result<()> {
     match reply {
         InstanceReply::Ok => Ok(()),
         InstanceReply::Output(text) => {
-            print!("{text}");
+            write_stdout(&text);
             if !text.ends_with('\n') {
-                println!();
+                write_stdout("\n");
             }
-            std::io::stdout().flush()?;
             Ok(())
         }
         InstanceReply::Error(error) => fail(error),
@@ -652,7 +784,7 @@ fn local_settings(paths: &Paths) -> Settings {
 }
 
 fn fail(message: impl std::fmt::Display) -> ! {
-    eprintln!("oxidezap: {message}");
+    write_stderr(&format!("oxidezap: {message}\n"));
     std::process::exit(1);
 }
 
@@ -675,7 +807,7 @@ fn init_tracing(log_file: Option<PathBuf>) {
             }
             Err(error) => {
                 let _ = subscriber.try_init();
-                eprintln!("oxidezap: could not open the log file: {error}");
+                write_stderr(&format!("oxidezap: could not open the log file: {error}\n"));
             }
         },
         None => {
@@ -819,9 +951,9 @@ fn smoke_settings() -> Settings {
 }
 
 fn print_help() {
-    println!(
+    write_stdout(&format!(
         "OxideZap {}\n\
-         A native WhatsApp Web desktop client for Linux, built with Rust and GPUI.\n\
+         A native WhatsApp Web desktop client for Linux and Windows, built with Rust and GPUI.\n\
          \n\
          Usage: oxidezap [OPTIONS] [FILE...] [URL]\n\
          \n\
@@ -854,9 +986,10 @@ fn print_help() {
          --share or pass several files; combine with --account to choose the\n\
          account. Nothing is sent automatically.\n\
          URLs: whatsapp://send?phone=..., https://wa.me/..., https://chat.whatsapp.com/...\n\
-         The application requires WebKitGTK 4.1 and an X11 or XWayland session.",
+         The application requires WebKitGTK 4.1 and X11/XWayland on Linux,\n\
+         or the Microsoft Edge WebView2 runtime on Windows.\n",
         env!("CARGO_PKG_VERSION")
-    );
+    ));
 }
 
 #[cfg(test)]

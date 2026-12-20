@@ -2,8 +2,11 @@ use std::fmt;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
@@ -325,8 +328,27 @@ impl fmt::Display for ForwardError {
 
 impl std::error::Error for ForwardError {}
 
+#[cfg(unix)]
 pub struct InstanceLock {
     _file: fs::File,
+}
+
+/// Windows single-instance lock. A named mutex is released by the kernel when
+/// the process exits or crashes, so a stale lock can never block the next
+/// start. The lock file path is meaningless here; Unix uses it because there
+/// is no cheap named kernel object shared by all users of the session.
+#[cfg(windows)]
+pub struct InstanceLock {
+    handle: isize,
+}
+
+#[cfg(windows)]
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.handle as *mut core::ffi::c_void);
+        }
+    }
 }
 
 /// Take an exclusive, non-blocking lock for this user's OxideZap instance.
@@ -335,6 +357,30 @@ pub struct InstanceLock {
 /// crashed process cannot leave a lock that blocks the next start. The socket
 /// alone is not enough: two processes can both observe a missing socket and
 /// race to bind it, which produced two application windows.
+#[cfg(windows)]
+pub fn acquire_lock(_path: &Path) -> Result<Option<InstanceLock>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    let name: Vec<u16> = "Local\\OxideZap-single-instance\0".encode_utf16().collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return Err(anyhow::anyhow!(
+            "could not create the single-instance mutex"
+        ));
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            CloseHandle(handle);
+        }
+        return Ok(None);
+    }
+    Ok(Some(InstanceLock {
+        handle: handle as isize,
+    }))
+}
+
+#[cfg(unix)]
 pub fn acquire_lock(path: &Path) -> Result<Option<InstanceLock>> {
     let file = fs::OpenOptions::new()
         .create(true)
@@ -380,6 +426,127 @@ impl Drop for InstanceListener {
 /// release (which waits for EOF before dispatching) cannot deadlock the
 /// caller. A listener that closes without an answer is treated as accepting
 /// the legacy fire-and-forget message.
+#[cfg(windows)]
+pub fn send_request(path: &Path, message: &InstanceMessage) -> Result<InstanceReply, ForwardError> {
+    let path = path.to_path_buf();
+    let message = message.clone();
+    let (tx, rx) = bounded(1);
+    std::thread::Builder::new()
+        .name("oxidezap-instance-client".into())
+        .spawn(move || {
+            let _ = tx.send(pipe_send(&path, &message));
+        })
+        .map_err(|error| ForwardError::Io(error.to_string()))?;
+    match rx.recv_timeout(CLIENT_TIMEOUT) {
+        Ok(result) => result,
+        Err(_) => Err(ForwardError::Io(
+            "timed out talking to the running instance".to_string(),
+        )),
+    }
+}
+
+/// Named pipe used to forward CLI requests on Windows. The path is the same
+/// per-user temp path the Unix socket uses, so hashing it keeps users apart.
+#[cfg(windows)]
+fn pipe_name(path: &Path) -> Vec<u16> {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.to_string_lossy().hash(&mut hasher);
+    format!("\\\\.\\pipe\\oxidezap-{:016x}\0", hasher.finish())
+        .encode_utf16()
+        .collect()
+}
+
+#[cfg(windows)]
+fn pipe_send(path: &Path, message: &InstanceMessage) -> Result<InstanceReply, ForwardError> {
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, GetLastError, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FlushFileBuffers, OPEN_EXISTING,
+        ReadFile, WriteFile,
+    };
+
+    let name = pipe_name(path);
+    let pipe = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if pipe == INVALID_HANDLE_VALUE {
+        let error = unsafe { GetLastError() };
+        return Err(match error {
+            ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY => ForwardError::NotRunning,
+            _ => ForwardError::Io(format!("could not open the instance pipe: {error}")),
+        });
+    }
+
+    let request = format!("{}\n", message.encode());
+    let mut written = 0u32;
+    let wrote = unsafe {
+        WriteFile(
+            pipe,
+            request.as_ptr(),
+            request.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        )
+    };
+    if wrote == 0 {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(pipe) };
+        return Err(ForwardError::Io(
+            "could not send the request to the running instance".to_string(),
+        ));
+    }
+    unsafe {
+        FlushFileBuffers(pipe);
+    }
+
+    let mut data = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let mut read = 0u32;
+        let ok = unsafe {
+            ReadFile(
+                pipe,
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || read == 0 {
+            break;
+        }
+        data.extend_from_slice(&buffer[..read as usize]);
+        if data.len() > MAX_MESSAGE_LEN * 2 {
+            break;
+        }
+    }
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(pipe) };
+
+    if data.is_empty() {
+        return if is_legacy_message(message) {
+            Ok(InstanceReply::Ok)
+        } else {
+            Err(ForwardError::Io(
+                "the running instance did not answer; restart OxideZap and try again".to_string(),
+            ))
+        };
+    }
+    let text = String::from_utf8_lossy(&data);
+    let (first_line, payload) = text.split_once('\n').unwrap_or((text.as_ref(), ""));
+    InstanceReply::decode(first_line, payload.to_string())
+}
+
+#[cfg(unix)]
 pub fn send_request(path: &Path, message: &InstanceMessage) -> Result<InstanceReply, ForwardError> {
     let mut stream = match UnixStream::connect(path) {
         Ok(stream) => stream,
@@ -448,6 +615,126 @@ pub fn send_request_with_retry(
     Err(ForwardError::NotRunning)
 }
 
+#[cfg(windows)]
+pub fn listen(path: &Path, tx: Sender<InstanceRequest>) -> Result<InstanceListener> {
+    let path = path.to_path_buf();
+    let server_path = path.clone();
+    let thread = std::thread::Builder::new()
+        .name("oxidezap-instance".into())
+        .spawn(move || {
+            if let Err(error) = pipe_server(&server_path, tx) {
+                warn!(%error, "single-instance pipe stopped");
+            }
+        })
+        .context("could not start the single-instance listener")?;
+    Ok(InstanceListener {
+        path,
+        _thread: thread,
+    })
+}
+
+#[cfg(windows)]
+fn pipe_server(path: &Path, tx: Sender<InstanceRequest>) -> Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, GetLastError};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FlushFileBuffers, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    };
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    };
+
+    let name = pipe_name(path);
+    loop {
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_UNLIMITED_INSTANCES,
+                8 * 1024,
+                8 * 1024,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if pipe == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return Err(anyhow::anyhow!(
+                "could not create the single-instance pipe: {}",
+                unsafe { GetLastError() }
+            ));
+        }
+
+        let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) };
+        if connected == 0 {
+            let error = unsafe { GetLastError() };
+            if error != ERROR_PIPE_CONNECTED {
+                unsafe { CloseHandle(pipe) };
+                continue;
+            }
+        }
+
+        let mut data = Vec::new();
+        let mut buffer = [0u8; 2048];
+        loop {
+            let mut read = 0u32;
+            let ok = unsafe {
+                ReadFile(
+                    pipe,
+                    buffer.as_mut_ptr(),
+                    buffer.len() as u32,
+                    &mut read,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || read == 0 {
+                break;
+            }
+            data.extend_from_slice(&buffer[..read as usize]);
+            if data.contains(&b'\n') || data.len() > MAX_MESSAGE_LEN {
+                break;
+            }
+        }
+
+        let line = String::from_utf8_lossy(&data);
+        let line = line.lines().next().unwrap_or("").trim();
+        if !line.is_empty() && line.len() <= MAX_MESSAGE_LEN {
+            if let Some(message) = InstanceMessage::parse(line) {
+                let (reply_tx, reply_rx) = bounded(1);
+                let request = InstanceRequest {
+                    message,
+                    reply: Some(reply_tx),
+                };
+                if tx.send(request).is_ok() {
+                    let reply = reply_rx.recv_timeout(REPLY_TIMEOUT).unwrap_or_else(|_| {
+                        InstanceReply::Error("the running instance did not respond".to_string())
+                    });
+                    let bytes = reply.encode();
+                    let mut written = 0u32;
+                    unsafe {
+                        WriteFile(
+                            pipe,
+                            bytes.as_ptr(),
+                            bytes.len() as u32,
+                            &mut written,
+                            std::ptr::null_mut(),
+                        );
+                        FlushFileBuffers(pipe);
+                    }
+                }
+            } else {
+                warn!("ignoring an unknown single-instance message");
+            }
+        }
+
+        unsafe {
+            DisconnectNamedPipe(pipe);
+            CloseHandle(pipe);
+        }
+    }
+}
+
+#[cfg(unix)]
 pub fn listen(path: &Path, tx: Sender<InstanceRequest>) -> Result<InstanceListener> {
     if path.exists() {
         // A stale socket from a crashed instance has no listener; remove it.
@@ -485,6 +772,7 @@ pub fn listen(path: &Path, tx: Sender<InstanceRequest>) -> Result<InstanceListen
     })
 }
 
+#[cfg(unix)]
 fn handle_stream(stream: UnixStream, tx: Sender<InstanceRequest>) {
     let Ok(mut writer) = stream.try_clone() else {
         warn!("could not clone the single-instance stream");
@@ -549,7 +837,7 @@ fn single_line(value: &str) -> String {
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::time::Duration;

@@ -297,17 +297,22 @@ pub fn redact_home_path(path: &Path, home: Option<&Path>) -> String {
         return display;
     };
     let home = home.display().to_string();
-    let home = home.trim_end_matches('/');
+    let home = home.trim_end_matches(['/', '\\']);
     if home.is_empty() {
         return display;
     }
-    if display.trim_end_matches('/') == home {
+    if display.trim_end_matches(['/', '\\']) == home {
         return "~".to_string();
     }
-    match display.strip_prefix(&format!("{home}/")) {
-        Some(rest) => format!("~/{rest}"),
-        None => display,
+    let Some(rest) = display.strip_prefix(home) else {
+        return display;
+    };
+    // A sibling such as `/home/tester2` shares the prefix but is not inside
+    // the home directory; only a path separator makes it a real child.
+    if !(rest.starts_with('/') || rest.starts_with('\\')) {
+        return display;
     }
+    format!("~/{}", rest.trim_start_matches(['/', '\\']))
 }
 
 /// Replaces the home directory string wherever it appears in free-form text.
@@ -316,7 +321,7 @@ fn redact_home_text(value: &str, home: Option<&Path>) -> String {
         return value.to_string();
     };
     let home = home.display().to_string();
-    let home = home.trim_end_matches('/');
+    let home = home.trim_end_matches(['/', '\\']);
     if home.is_empty() {
         return value.to_string();
     }
@@ -326,8 +331,10 @@ fn redact_home_text(value: &str, home: Option<&Path>) -> String {
 /// The current home directory, used for `~` redaction and message scrubbing.
 pub fn current_home() -> Option<PathBuf> {
     std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .filter(|path| path.is_absolute() && !path.as_os_str().is_empty())
+        .or_else(|| directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf()))
 }
 
 fn row(label: &'static str, value: impl Into<String>) -> ReportRow {
@@ -519,6 +526,12 @@ fn webkit_env_names() -> String {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn gtk_version() -> String {
+    "n/a".to_string()
+}
+
+#[cfg(target_os = "linux")]
 fn gtk_version() -> String {
     format!(
         "{}.{}.{}",
@@ -528,6 +541,12 @@ fn gtk_version() -> String {
     )
 }
 
+#[cfg(not(target_os = "linux"))]
+fn webkit_version() -> String {
+    "n/a".to_string()
+}
+
+#[cfg(target_os = "linux")]
 fn webkit_version() -> String {
     // SAFETY: the WebKitGTK version getters only return library constants and
     // do not require GTK or WebKit to be initialized on the calling thread.

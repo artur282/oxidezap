@@ -1585,6 +1585,13 @@ pub fn test_proxy_connection(proxy: &ProxySettings) -> Result<String, String> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn system_proxy_uris() -> Result<Vec<String>, String> {
+    // Windows: no GTK gio proxy resolver; Stage 3 will use WinHTTP. No system proxies.
+    Ok(Vec::new())
+}
+
+#[cfg(target_os = "linux")]
 fn system_proxy_uris() -> Result<Vec<String>, String> {
     use gtk::gio::prelude::ProxyResolverExt;
 
@@ -2439,6 +2446,11 @@ fn unix_seconds(now: SystemTime) -> u64 {
 }
 
 fn local_now(now: SystemTime) -> Option<LocalDateTime> {
+    local_now_impl(now)
+}
+
+#[cfg(unix)]
+fn local_now_impl(now: SystemTime) -> Option<LocalDateTime> {
     let seconds = i64::try_from(unix_seconds(now)).ok()?;
     let seconds: libc::time_t = seconds as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -2460,11 +2472,34 @@ fn local_now(now: SystemTime) -> Option<LocalDateTime> {
     })
 }
 
+#[cfg(not(unix))]
+fn local_now_impl(now: SystemTime) -> Option<LocalDateTime> {
+    // Windows: UTC fallback for scaffolding; Stage 3 will use Win32 localtime_s.
+    let seconds: i64 = i64::try_from(unix_seconds(now)).ok()?;
+    let days = seconds.div_euclid(86_400);
+    let tod = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    Some(LocalDateTime {
+        year,
+        month,
+        day,
+        hour: u32::try_from(tod / 3600).ok()?,
+        minute: u32::try_from((tod % 3600) / 60).ok()?,
+        day_number: days,
+        weekday: (usize::try_from((days + 3).rem_euclid(7)).ok()?),
+    })
+}
+
 /// Resolves a local wall-clock instant through libc's `mktime`, which applies
 /// the desktop timezone and DST rules. A time that falls in a DST gap is
 /// normalized forward by libc; an ambiguous repeated time resolves to the
 /// first occurrence.
 fn local_time_at(day_number: i64, minutes: u32) -> Option<SystemTime> {
+    local_time_at_impl(day_number, minutes)
+}
+
+#[cfg(unix)]
+fn local_time_at_impl(day_number: i64, minutes: u32) -> Option<SystemTime> {
     let (year, month, day) = civil_from_days(day_number);
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     tm.tm_year = i32::try_from(year - 1900).ok()?;
@@ -2479,6 +2514,18 @@ fn local_time_at(day_number: i64, minutes: u32) -> Option<SystemTime> {
         return None;
     }
     UNIX_EPOCH.checked_add(Duration::from_secs(u64::try_from(seconds).ok()?))
+}
+
+#[cfg(not(unix))]
+fn local_time_at_impl(day_number: i64, minutes: u32) -> Option<SystemTime> {
+    // Windows: UTC fallback for scaffolding; Stage 3 will use Win32 mktime equivalent.
+    let secs = day_number
+        .saturating_mul(86_400)
+        .saturating_add(i64::from(minutes) * 60);
+    if secs < 0 {
+        return None;
+    }
+    UNIX_EPOCH.checked_add(Duration::from_secs(u64::try_from(secs).ok()?))
 }
 
 fn weekday_for_day(day_number: i64) -> usize {
@@ -2755,7 +2802,10 @@ impl Settings {
 
     pub fn load(path: &Path) -> Result<Self> {
         let data = fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
-        let mut settings: Self = serde_json::from_slice(&data)
+        // Windows editors commonly save UTF-8 with a BOM; serde_json rejects
+        // it. Ignore the BOM instead of discarding the user's settings.
+        let data = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&data);
+        let mut settings: Self = serde_json::from_slice(data)
             .with_context(|| format!("could not parse {}", path.display()))?;
         settings.normalize();
         Ok(settings)
@@ -4699,6 +4749,17 @@ mod tests {
         let settings = Settings::load_or_default(&path);
         assert_eq!(settings.accounts.len(), 1);
         assert!(path.with_extension("json.broken").exists());
+    }
+
+    #[test]
+    fn a_utf8_bom_does_not_discard_the_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(br#"{"onboarding_completed": true}"#);
+        fs::write(&path, bytes).unwrap();
+        let settings = Settings::load(&path).unwrap();
+        assert!(settings.onboarding_completed);
     }
 
     #[cfg(unix)]

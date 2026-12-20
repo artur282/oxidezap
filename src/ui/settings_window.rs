@@ -35,6 +35,7 @@ use crate::ui::components::{
 use crate::ui::text_input::TextField;
 use crate::updates::{InstallFailure, InstallState, UpdateState, UpdateSupport};
 
+#[cfg(target_os = "linux")]
 use gtk::prelude::{FileChooserExt, NativeDialogExt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5163,6 +5164,17 @@ fn read_custom_css_file(path: &Path) -> Result<String, String> {
 /// Schedules a native GTK file chooser on the GTK/WebKit thread. This function
 /// is called from the GPUI thread and never blocks it: the dialog runs on the
 /// GTK main context, and the caller polls `result` from a GPUI task.
+#[cfg(not(target_os = "linux"))]
+fn request_file_chooser(
+    _mode: FileChooserMode,
+    _suggested_name: String,
+    result: Sender<Option<PathBuf>>,
+) {
+    // Windows: no GTK native chooser; Stage 3 will use Win32/WinRT pickers.
+    let _ = result.send(None);
+}
+
+#[cfg(target_os = "linux")]
 fn request_file_chooser(
     mode: FileChooserMode,
     suggested_name: String,

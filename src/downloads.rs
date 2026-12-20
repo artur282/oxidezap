@@ -1056,10 +1056,16 @@ mod tests {
         let first = layout.reserve("a", "file.txt", at).unwrap();
         let second = layout.reserve("a", "file.txt", at).unwrap();
 
-        assert_eq!(first, dir.path().join("Account").join("file.txt"));
-        assert_eq!(second, dir.path().join("Account").join("file (1).txt"));
+        // `reserve` canonicalizes the folder, which on Windows adds the
+        // `\\?\` verbatim prefix. Compare against the same canonical root.
+        let root = dir.path().canonicalize().unwrap();
+        assert_eq!(first, root.join("Account").join("file.txt"));
+        assert_eq!(second, root.join("Account").join("file (1).txt"));
     }
 
+    // Creating symlinks on Windows needs Developer Mode or extra privileges,
+    // so this Unix-specific security check is only exercised there.
+    #[cfg(unix)]
     #[test]
     fn layout_rejects_a_symlinked_account_folder_that_escapes_the_base() {
         let dir = tempfile::tempdir().unwrap();
@@ -1078,13 +1084,20 @@ mod tests {
 
     #[test]
     fn base_directory_must_be_absolute_and_a_directory() {
+        #[cfg(unix)]
+        let absolute = PathBuf::from("/tmp/downloads");
+        #[cfg(windows)]
+        let absolute = std::env::temp_dir();
         assert_eq!(
-            valid_base_dir(" /tmp/downloads "),
-            Some(PathBuf::from("/tmp/downloads"))
+            valid_base_dir(&format!(" {} ", absolute.display())),
+            Some(absolute.clone())
         );
         assert_eq!(valid_base_dir("relative/path"), None);
         assert_eq!(valid_base_dir(""), None);
-        assert_eq!(valid_base_dir("/tmp/downloads\nrm -rf"), None);
+        assert_eq!(
+            valid_base_dir(&format!("{}\nrm -rf", absolute.display())),
+            None
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("file");

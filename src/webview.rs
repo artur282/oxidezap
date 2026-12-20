@@ -407,7 +407,7 @@ impl GtkHandle {
         });
     }
 
-    pub fn set_embedded_bounds(&self, account_id: &str, width: i32, height: i32) {
+    pub fn set_embedded_bounds(&self, account_id: &str, width: i32, height: i32, _scale: f32) {
         self.send(GtkCommand::SetEmbeddedBounds {
             account_id: account_id.to_string(),
             width,
@@ -428,6 +428,11 @@ impl GtkHandle {
 
     pub fn set_proxy(&self, proxy: ProxySettings) {
         self.send(GtkCommand::SetProxy { proxy });
+    }
+
+    pub fn set_theme(&self, _account_id: &str, _theme: crate::settings::ThemeMode) {
+        // WebKitGTK follows the native GTK shell theme; the web content theme
+        // is controlled by WhatsApp Web itself on Linux.
     }
 
     pub fn set_appearance(&self, appearance: AppearanceSettings) {
