@@ -10,6 +10,7 @@ mod links;
 mod lock;
 mod notify;
 mod paths;
+mod platform;
 mod secrets;
 mod settings;
 mod shortcut;
@@ -20,7 +21,13 @@ mod tray;
 mod ui;
 mod unread;
 mod updates;
+#[cfg(target_os = "linux")]
+#[path = "webview.rs"]
 mod webview;
+#[cfg(target_os = "windows")]
+#[path = "webview_windows.rs"]
+mod webview;
+#[cfg(target_os = "linux")]
 mod x11;
 
 use std::fs::{self, File, OpenOptions};
@@ -41,6 +48,7 @@ use crate::assets::Assets;
 use crate::badge::Badge;
 use crate::hotkey::HotkeyHandle;
 use crate::paths::Paths;
+use crate::platform::Native;
 use crate::settings::{Account, Settings};
 use crate::shortcut::Shortcut;
 use crate::single_instance::{
@@ -49,7 +57,6 @@ use crate::single_instance::{
 };
 use crate::tray::TrayHandle;
 use crate::webview::GtkHandle;
-use crate::x11::X11;
 
 const SMOKE_HTML: &str = r#"<!doctype html>
 <html>
@@ -84,6 +91,7 @@ struct Cli {
     account: Option<String>,
     chat: Option<String>,
     share: Vec<PathBuf>,
+    wait_pid: Option<u32>,
 }
 
 impl Cli {
@@ -98,6 +106,17 @@ impl Cli {
                 "-V" | "--version" => cli.version = true,
                 "--smoke-test" => cli.smoke_test = true,
                 "--autostart" => cli.autostart = true,
+                "--wait-pid" => {
+                    index += 1;
+                    let value = args
+                        .get(index)
+                        .ok_or_else(|| "--wait-pid requires a process id".to_string())?;
+                    cli.wait_pid = Some(
+                        value
+                            .parse()
+                            .map_err(|_| "--wait-pid expects a numeric process id".to_string())?,
+                    );
+                }
                 "--print-download-dirs" => cli.print_download_dirs = true,
                 "--show" => cli.set_action(Action::Show)?,
                 "--toggle" => cli.set_action(Action::Toggle)?,
@@ -363,6 +382,7 @@ fn main() -> Result<()> {
 
     let smoke = cli.smoke_test;
     let autostart = cli.autostart;
+    let wait_pid = cli.wait_pid;
     if let Err(error) = cli.validate_share() {
         eprintln!("oxidezap: {error}");
         std::process::exit(2);
@@ -401,6 +421,13 @@ fn main() -> Result<()> {
     diagnostics::install_panic_hook(paths.logs_dir().join("crash.log"));
     init_tracing((!smoke).then(|| paths.log_file()));
     paths.write_runtime_assets()?;
+
+    #[cfg(target_os = "windows")]
+    if !smoke && let Some(pid) = wait_pid {
+        platform::wait_for_process_exit(pid);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = wait_pid;
 
     let _instance_lock = if !smoke {
         match single_instance::acquire_lock(&paths.lock_file)? {
@@ -514,7 +541,7 @@ fn main() -> Result<()> {
     let shortcut = Shortcut::parse(&settings.shortcut).unwrap_or_default();
     let hotkey: HotkeyHandle = hotkey::start(shortcut, hotkey_tx);
     let badge = Badge::start();
-    let x11 = X11::connect().context("OxideZap requires an X11 or XWayland session")?;
+    let native = Native::connect().context("OxideZap could not connect to the window server")?;
 
     let startup_url = args.iter().find(|arg| is_url(arg.as_str())).cloned();
     let startup_html = if smoke {
@@ -546,7 +573,7 @@ fn main() -> Result<()> {
                     settings_for_model.clone(),
                     gtk.clone(),
                     gtk_events_rx,
-                    x11,
+                    native,
                     tray,
                     tray_rx,
                     hotkey,
@@ -818,6 +845,17 @@ fn smoke_settings() -> Settings {
     }
 }
 
+fn platform_requirements() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "The application requires WebKitGTK 4.1 and an X11 or XWayland session."
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "The application requires Microsoft Edge WebView2 Runtime."
+    }
+}
+
 fn print_help() {
     println!(
         "OxideZap {}\n\
@@ -854,8 +892,9 @@ fn print_help() {
          --share or pass several files; combine with --account to choose the\n\
          account. Nothing is sent automatically.\n\
          URLs: whatsapp://send?phone=..., https://wa.me/..., https://chat.whatsapp.com/...\n\
-         The application requires WebKitGTK 4.1 and an X11 or XWayland session.",
-        env!("CARGO_PKG_VERSION")
+         {requirements}",
+        env!("CARGO_PKG_VERSION"),
+        requirements = platform_requirements()
     );
 }
 

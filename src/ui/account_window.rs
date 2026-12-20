@@ -30,6 +30,8 @@ pub struct AccountWindow {
     composition_surface: Option<WindowCompositionSurface>,
     composition_xid: Option<u32>,
     composition_size: Option<(i32, i32)>,
+    #[cfg(target_os = "windows")]
+    native_registered: bool,
 }
 
 impl AccountWindow {
@@ -47,9 +49,12 @@ impl AccountWindow {
             composition_surface: None,
             composition_xid: None,
             composition_size: None,
+            #[cfg(target_os = "windows")]
+            native_registered: false,
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub fn ensure_composition(
         &mut self,
         window: &mut Window,
@@ -77,6 +82,34 @@ impl AccountWindow {
         self.model
             .update(cx, |model, _| model.set_composition_xid(&account_id, xid));
         Some(xid)
+    }
+
+    /// On Windows the GPUI window exposes its HWND through raw-window-handle.
+    /// Registering it lets the app store window modes and lets the WebView2
+    /// backend create a child container under the native client area.
+    #[cfg(target_os = "windows")]
+    pub fn ensure_composition(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u32> {
+        if self.native_registered {
+            return None;
+        }
+        use raw_window_handle::HasWindowHandle;
+        let raw = <Window as HasWindowHandle>::window_handle(window)
+            .ok()?
+            .as_raw();
+        let RawWindowHandle::Win32(handle) = raw else {
+            return None;
+        };
+        let hwnd = handle.hwnd.get() as usize as u64;
+        self.native_registered = true;
+        let account_id = self.account_id.clone();
+        self.model.update(cx, |model, _| {
+            model.register_native_window(&account_id, hwnd)
+        });
+        None
     }
 
     pub(crate) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -260,6 +293,23 @@ impl Render for AccountWindow {
                 let _ = platform.set_bounds(bounds);
             }
             let size = (bounds.size.width.0, bounds.size.height.0);
+            if self.composition_size != Some(size) {
+                self.composition_size = Some(size);
+                let account_id = self.account_id.clone();
+                self.model.update(cx, |model, cx| {
+                    model.set_embedded_bounds(&account_id, size.0, size.1, cx);
+                });
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if self.native_registered {
+            let viewport = window.viewport_size();
+            let content = gpui::size(
+                viewport.width,
+                (viewport.height - px(TITLEBAR_HEIGHT)).max(px(0.)),
+            );
+            let pixels = content.to_device_pixels(window.scale_factor());
+            let size = (pixels.width.0, pixels.height.0);
             if self.composition_size != Some(size) {
                 self.composition_size = Some(size);
                 let account_id = self.account_id.clone();

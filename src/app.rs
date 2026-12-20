@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -17,8 +18,11 @@ use gpui::{
     WindowOptions, point, prelude::*, px, size,
 };
 use tracing::{debug, error, info, warn};
+#[cfg(target_os = "linux")]
 use zbus::MatchRule;
+#[cfg(target_os = "linux")]
 use zbus::blocking::MessageIterator;
+#[cfg(target_os = "linux")]
 use zbus::message::Type as MessageType;
 
 use crate::autostart;
@@ -29,6 +33,9 @@ use crate::links;
 use crate::lock;
 use crate::notify;
 use crate::paths::{APP_ID, Paths};
+use crate::platform::{Native, NativeWindow};
+#[cfg(target_os = "linux")]
+use crate::platform::{WindowInfo, select_account_window};
 use crate::settings::performance::{
     MEMORY_PRESSURE_CHECK_INTERVAL, POWER_POLL_INTERVAL, PerformanceCadence, PerformanceStatus,
     PowerState, detect_power_state, effective_memory, system_memory_is_critically_low,
@@ -58,9 +65,10 @@ use crate::ui::settings_window::SettingsWindow;
 use crate::updates::{self, InstallEnvironment, InstallState, UpdateState};
 use crate::webview::{
     ConnectionState as BrowserConnectionState, GtkCommand, GtkEvent, GtkHandle, LoadState,
-    OVERLAY_MARGIN, TITLEBAR_HEIGHT, WHATSAPP_URL,
+    WHATSAPP_URL,
 };
-use crate::x11::{WindowInfo, X11, select_account_window};
+#[cfg(target_os = "linux")]
+use crate::webview::{OVERLAY_MARGIN, TITLEBAR_HEIGHT};
 
 use self::downloads::{
     DownloadLayout, DownloadManager, DownloadRecord, DownloadStatus, DownloadWriter, now_millis,
@@ -188,74 +196,6 @@ fn monitor_areas(randr: Vec<MonitorArea>, cx: &App) -> Vec<MonitorArea> {
     choose_monitor_areas(randr, display_monitor_areas(cx))
 }
 
-/// Sends an EWMH `_NET_WM_STATE` client message to add or remove up to two
-/// states. It is used for always-on-top and to leave maximized mode before a
-/// mini window is resized.
-fn set_wm_state(
-    x11: &X11,
-    window: u32,
-    enabled: bool,
-    first: &[u8],
-    second: Option<&[u8]>,
-) -> Result<()> {
-    use x11rb::connection::Connection as _;
-    use x11rb::protocol::xproto::ConnectionExt as _;
-    use x11rb::protocol::xproto::{ClientMessageEvent, EventMask};
-
-    let state_atom = x11.conn.intern_atom(false, b"_NET_WM_STATE")?.reply()?.atom;
-    let first_atom = x11.conn.intern_atom(false, first)?.reply()?.atom;
-    let second_atom = match second {
-        Some(name) => x11.conn.intern_atom(false, name)?.reply()?.atom,
-        None => 0,
-    };
-    // 0 removes, 1 adds, 2 toggles. Source indication 1 is a normal application.
-    let action = u32::from(enabled);
-    let event = ClientMessageEvent::new(
-        32,
-        window,
-        state_atom,
-        [action, first_atom, second_atom, 1, 0],
-    );
-    x11.conn.send_event(
-        false,
-        x11.root,
-        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-        event,
-    )?;
-    x11.conn.flush()?;
-    Ok(())
-}
-
-fn set_always_on_top_state(x11: &X11, window: u32, enabled: bool) -> Result<()> {
-    set_wm_state(x11, window, enabled, b"_NET_WM_STATE_ABOVE", None)
-}
-
-fn leave_maximized_state(x11: &X11, window: u32) -> Result<()> {
-    set_wm_state(
-        x11,
-        window,
-        false,
-        b"_NET_WM_STATE_MAXIMIZED_VERT",
-        Some(b"_NET_WM_STATE_MAXIMIZED_HORZ"),
-    )
-}
-
-fn set_window_min_size(x11: &X11, window: u32, width: f32, height: f32) -> Result<()> {
-    use x11rb::connection::Connection as _;
-    use x11rb::properties::WmSizeHints;
-
-    let mut hints = WmSizeHints::get_normal_hints(&x11.conn, window)?
-        .reply()?
-        .unwrap_or_default();
-    hints.min_size = Some((
-        width.round().max(1.0) as i32,
-        height.round().max(1.0) as i32,
-    ));
-    hints.set_normal_hints(&x11.conn, window)?.check()?;
-    x11.conn.flush()?;
-    Ok(())
-}
-
 /// Why the application lock is being requested. Manual locks always act;
 /// automatic triggers respect their individual Security toggle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,7 +210,7 @@ enum LockTrigger {
 
 /// Session events received from logind and desktop ScreenSaver services.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SystemLockEvent {
+pub(crate) enum SystemLockEvent {
     Suspend,
     Resume,
     ScreenLocked,
@@ -366,6 +306,7 @@ fn hotkey_bindings(toggle: Shortcut, boss_key: &str, command_palette: &str) -> H
     )
 }
 
+#[cfg(target_os = "linux")]
 fn logind_event(sleeping: bool) -> SystemLockEvent {
     if sleeping {
         SystemLockEvent::Suspend
@@ -376,21 +317,29 @@ fn logind_event(sleeping: bool) -> SystemLockEvent {
 
 /// ScreenSaver implementations use different bus names and object paths, but
 /// every known interface contains `ScreenSaver`.
+#[cfg(target_os = "linux")]
 fn is_screen_saver_interface(interface: &str) -> bool {
     interface.to_ascii_lowercase().contains("screensaver")
 }
 
 /// Signals are rare; a small queue keeps memory bounded if the UI thread is
 /// busy while the machine suspends.
+#[cfg(target_os = "linux")]
 const LOCK_EVENT_QUEUE: usize = 8;
 
 /// Starts best-effort session watchers. Every failure is logged and ignored:
 /// locking still works manually, on hide, and on idle when those are enabled.
 fn start_system_lock_watchers(tx: Sender<SystemLockEvent>) {
-    spawn_lock_watcher("oxidezap-logind", tx.clone(), watch_logind);
-    spawn_lock_watcher("oxidezap-screensaver", tx, watch_screen_saver);
+    #[cfg(target_os = "linux")]
+    {
+        spawn_lock_watcher("oxidezap-logind", tx.clone(), watch_logind);
+        spawn_lock_watcher("oxidezap-screensaver", tx, watch_screen_saver);
+    }
+    #[cfg(target_os = "windows")]
+    crate::platform::start_system_lock_watchers(tx);
 }
 
+#[cfg(target_os = "linux")]
 fn spawn_lock_watcher(name: &str, tx: Sender<SystemLockEvent>, watch: fn(Sender<SystemLockEvent>)) {
     if let Err(error) = thread::Builder::new()
         .name(name.to_string())
@@ -403,6 +352,7 @@ fn spawn_lock_watcher(name: &str, tx: Sender<SystemLockEvent>, watch: fn(Sender<
 /// Watches `org.freedesktop.login1.Manager.PrepareForSleep` on the system bus.
 /// Both edges lock: the pre-sleep signal may arrive while the UI is already
 /// frozen, and the resume signal guarantees the lock is active after waking.
+#[cfg(target_os = "linux")]
 fn watch_logind(tx: Sender<SystemLockEvent>) {
     let connection = match zbus::blocking::Connection::system() {
         Ok(connection) => connection,
@@ -448,6 +398,7 @@ fn watch_logind(tx: Sender<SystemLockEvent>) {
 /// Watches `ActiveChanged` signals from any desktop ScreenSaver interface.
 /// GNOME, KDE, Cinnamon, MATE, and XFCE expose different names, so the
 /// interface name is matched by suffix instead of assuming one desktop.
+#[cfg(target_os = "linux")]
 fn watch_screen_saver(tx: Sender<SystemLockEvent>) {
     let connection = match zbus::blocking::Connection::session() {
         Ok(connection) => connection,
@@ -499,7 +450,7 @@ fn watch_screen_saver(tx: Sender<SystemLockEvent>) {
 pub struct SmokeState {
     pub account_id: String,
     pub started: Instant,
-    pub gtk_xid: Option<u32>,
+    pub gtk_xid: Option<NativeWindow>,
     pub loaded_at: Option<Instant>,
     pub verified: bool,
 }
@@ -1167,7 +1118,7 @@ pub struct AppModel {
     pub paths: Paths,
     pub settings: Settings,
     pub gtk: GtkHandle,
-    pub x11: X11,
+    pub native: Native,
     pub locked: bool,
     pub quitting: bool,
     gtk_events: Receiver<GtkEvent>,
@@ -1179,8 +1130,8 @@ pub struct AppModel {
     badge: Badge,
     instance_listener: Option<InstanceListener>,
     account_windows: HashMap<String, WindowHandle<AccountWindow>>,
-    account_xids: HashMap<String, u32>,
-    composition_xids: HashMap<String, u32>,
+    account_xids: HashMap<String, NativeWindow>,
+    composition_xids: HashMap<String, NativeWindow>,
     /// Desired page focus per account. GPUI window activation mirrors the real
     /// X11 foreground state to the embedded GTK view, whose foreign GdkWindow
     /// never receives focus events from GDK. Deduplicated before sending.
@@ -1236,7 +1187,7 @@ pub struct AppModel {
     update_check_running: bool,
     /// Held after a restart request so the replacement process waits for this
     /// one to exit before it touches the single-instance lock.
-    restart_guard: Option<std::os::unix::net::UnixStream>,
+    restart_guard: Option<crate::platform::RestartGuard>,
     last_idle_check: Instant,
     last_scale_check: Instant,
     last_dnd_check: Instant,
@@ -1274,7 +1225,7 @@ impl AppModel {
         settings: Settings,
         gtk: GtkHandle,
         gtk_events: Receiver<GtkEvent>,
-        x11: X11,
+        native: Native,
         tray: Option<TrayHandle>,
         tray_actions: Receiver<TrayAction>,
         hotkey: HotkeyHandle,
@@ -1314,7 +1265,7 @@ impl AppModel {
             paths,
             settings,
             gtk,
-            x11,
+            native,
             locked: false,
             quitting: false,
             gtk_events,
@@ -1552,8 +1503,15 @@ impl AppModel {
 
     /// Theme for one account window. The account override wins; otherwise the
     /// global theme applies. Other windows keep using [`Self::theme`].
-    pub fn set_composition_xid(&mut self, account_id: &str, xid: u32) {
+    pub fn set_composition_xid(&mut self, account_id: &str, xid: NativeWindow) {
         self.composition_xids.insert(account_id.to_string(), xid);
+    }
+
+    /// Registers the native GPUI window handle on platforms that do not use
+    /// X11 window discovery (Windows HWND).
+    #[cfg(target_os = "windows")]
+    pub fn register_native_window(&mut self, account_id: &str, window: NativeWindow) {
+        self.account_xids.insert(account_id.to_string(), window);
     }
 
     /// Mirrors whether the account's GPUI window is foregrounded to its
@@ -1803,7 +1761,7 @@ impl AppModel {
             && self.last_idle_check.elapsed() >= Duration::from_secs(5)
         {
             self.last_idle_check = Instant::now();
-            if let Some(idle) = self.x11.idle_ms() {
+            if let Some(idle) = self.native.idle_ms() {
                 let threshold = u64::from(self.settings.lock.idle_minutes) * 60 * 1000;
                 if u64::from(idle) >= threshold {
                     self.lock_for(LockTrigger::Idle, cx);
@@ -2233,11 +2191,11 @@ impl AppModel {
 
     /// Applies the persisted window modes after the GPUI window is tagged. Until
     /// then there is no X11 id to configure, so the modes wait for this call.
-    fn apply_window_modes(&self, account_id: &str, xid: u32) {
+    fn apply_window_modes(&self, account_id: &str, xid: NativeWindow) {
         let Some(account) = self.settings.account(account_id) else {
             return;
         };
-        if let Err(error) = set_always_on_top_state(&self.x11, xid, account.always_on_top) {
+        if let Err(error) = self.native.set_always_on_top(xid, account.always_on_top) {
             warn!(%error, "could not update the always-on-top state");
         }
         self.gtk
@@ -2247,7 +2205,7 @@ impl AppModel {
         } else {
             (NORMAL_MIN_WIDTH, NORMAL_MIN_HEIGHT)
         };
-        if let Err(error) = set_window_min_size(&self.x11, xid, min_width, min_height) {
+        if let Err(error) = self.native.set_window_min_size(xid, min_width, min_height) {
             warn!(%error, "could not update the window minimum size");
         }
         if let Some(bounds) = self.pending_window_bounds.borrow_mut().remove(account_id) {
@@ -2264,7 +2222,7 @@ impl AppModel {
         }
         account.always_on_top = enabled;
         if let Some(xid) = self.account_xids.get(account_id).copied()
-            && let Err(error) = set_always_on_top_state(&self.x11, xid, enabled)
+            && let Err(error) = self.native.set_always_on_top(xid, enabled)
         {
             warn!(%error, "could not update the always-on-top state");
         }
@@ -2285,7 +2243,7 @@ impl AppModel {
         if account.mini_mode == enabled {
             return;
         }
-        let monitors = monitor_areas(self.x11.monitor_areas(), cx);
+        let monitors = monitor_areas(self.native.monitor_areas(), cx);
         let handle = self.account_windows.get(account_id).copied();
         let current = handle.and_then(|handle| {
             handle
@@ -2310,9 +2268,10 @@ impl AppModel {
                 }
             }
             if let Some(xid) = self.account_xids.get(account_id).copied() {
-                let _ = leave_maximized_state(&self.x11, xid);
+                let _ = self.native.leave_maximized(xid);
                 if let Err(error) =
-                    set_window_min_size(&self.x11, xid, MINI_MIN_WIDTH, MINI_MIN_HEIGHT)
+                    self.native
+                        .set_window_min_size(xid, MINI_MIN_WIDTH, MINI_MIN_HEIGHT)
                 {
                     warn!(%error, "could not shrink the window minimum size");
                 }
@@ -2331,7 +2290,8 @@ impl AppModel {
             }
             if let Some(xid) = self.account_xids.get(account_id).copied() {
                 if let Err(error) =
-                    set_window_min_size(&self.x11, xid, NORMAL_MIN_WIDTH, NORMAL_MIN_HEIGHT)
+                    self.native
+                        .set_window_min_size(xid, NORMAL_MIN_WIDTH, NORMAL_MIN_HEIGHT)
                 {
                     warn!(%error, "could not restore the window minimum size");
                 }
@@ -2357,7 +2317,7 @@ impl AppModel {
         // Saved and GPUI bounds are logical pixels; X11 configure requests use
         // physical pixels.
         let scale = self.scales.get(account_id).copied().unwrap_or(1.0).max(1.0);
-        if let Err(error) = self.x11.configure(
+        if let Err(error) = self.native.configure(
             xid,
             (bounds.x * scale).round() as i32,
             (bounds.y * scale).round() as i32,
@@ -3443,7 +3403,7 @@ impl AppModel {
         account: Account,
         handle: WindowHandle<AccountWindow>,
         html: Option<String>,
-        known_windows: Vec<u32>,
+        known_windows: Vec<NativeWindow>,
         cx: &mut Context<Self>,
     ) {
         self.account_windows.insert(account.id.clone(), handle);
@@ -3759,34 +3719,53 @@ impl AppModel {
         }
     }
 
-    /// Returns keyboard focus to the WebKit overlay that sits above the account
-    /// window. The overlay is a separate top-level X11 window, so activating the
-    /// GPUI wrapper alone would leave typing in the native shell.
+    /// Returns keyboard focus to the web content that sits below the native
+    /// titlebar. On X11 the WebKit overlay is a separate top-level window, so
+    /// activating the GPUI wrapper alone would leave typing in the native shell.
     fn focus_account_content(&mut self, account_id: &str) {
         if self.hidden_accounts.contains(account_id) {
             return;
         }
         self.set_content_focus(account_id, true);
-        let Some(parent) = self.account_xids.get(account_id).copied() else {
-            return;
-        };
-        let Some(content) = self.find_account_content(parent) else {
-            let _ = self.x11.activate(parent);
-            return;
-        };
-        let _ = self.x11.activate(content);
-        use x11rb::connection::Connection as _;
-        use x11rb::protocol::xproto::{ConnectionExt as _, InputFocus};
-        let _ = self
-            .x11
-            .conn
-            .set_input_focus(InputFocus::PARENT, content, x11rb::CURRENT_TIME);
-        let _ = self.x11.conn.flush();
+        #[cfg(target_os = "linux")]
+        {
+            let Some(parent) = self.account_xids.get(account_id).copied() else {
+                return;
+            };
+            let Some(content) = self.find_account_content(parent) else {
+                let _ = self.native.activate(parent);
+                return;
+            };
+            let _ = self.native.activate(content);
+            use x11rb::connection::Connection as _;
+            use x11rb::protocol::xproto::{ConnectionExt as _, InputFocus};
+            let _ =
+                self.native
+                    .conn
+                    .set_input_focus(InputFocus::PARENT, content, x11rb::CURRENT_TIME);
+            let _ = self.native.conn.flush();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(window) = self.account_xids.get(account_id).copied() {
+                let _ = self.native.activate(window);
+            }
+        }
     }
 
-    fn find_account_content(&self, parent: u32) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    fn find_account_content(
+        &self,
+        parent: crate::platform::NativeWindow,
+    ) -> Option<crate::platform::NativeWindow> {
         use x11rb::protocol::xproto::ConnectionExt as _;
-        let tree = self.x11.conn.query_tree(self.x11.root).ok()?.reply().ok()?;
+        let tree = self
+            .native
+            .conn
+            .query_tree(self.native.root)
+            .ok()?
+            .reply()
+            .ok()?;
         if let Some(window) = tree
             .children
             .iter()
@@ -3798,8 +3777,8 @@ impl AppModel {
         if self.account_windows.len() == 1 {
             let pid = std::process::id();
             return tree.children.iter().copied().find(|window| {
-                self.x11.pid_of(*window) == Some(pid)
-                    && self.x11.title_of(*window).as_deref() == Some("OxideZap content")
+                self.native.pid_of(*window) == Some(pid)
+                    && self.native.title_of(*window).as_deref() == Some("OxideZap content")
             });
         }
         None
@@ -3808,20 +3787,29 @@ impl AppModel {
     /// Finds the WebKit overlay for a parent window. Reparenting window managers
     /// keep the client under a frame, so the transient hint is checked on the
     /// root child and on one level of children.
-    fn content_window(&self, window: u32, parent: u32) -> Option<u32> {
-        if self.x11.transient_for(window) == Some(parent)
-            && self.x11.title_of(window).as_deref() == Some("OxideZap content")
+    #[cfg(target_os = "linux")]
+    fn content_window(
+        &self,
+        window: crate::platform::NativeWindow,
+        parent: crate::platform::NativeWindow,
+    ) -> Option<crate::platform::NativeWindow> {
+        if self.native.transient_for(window) == Some(parent)
+            && self.native.title_of(window).as_deref() == Some("OxideZap content")
         {
             return Some(window);
         }
         self.direct_children(window)
             .into_iter()
-            .find(|child| self.x11.transient_for(*child) == Some(parent))
+            .find(|child| self.native.transient_for(*child) == Some(parent))
     }
 
-    fn direct_children(&self, window: u32) -> Vec<u32> {
+    #[cfg(target_os = "linux")]
+    fn direct_children(
+        &self,
+        window: crate::platform::NativeWindow,
+    ) -> Vec<crate::platform::NativeWindow> {
         use x11rb::protocol::xproto::ConnectionExt as _;
-        self.x11
+        self.native
             .conn
             .query_tree(window)
             .ok()
@@ -4033,7 +4021,7 @@ impl AppModel {
         self.set_content_focus(account_id, false);
         self.hidden_since.mark_hidden(account_id, Instant::now());
         if let Some(xid) = self.account_xids.get(account_id).copied()
-            && let Err(error) = self.x11.unmap(xid)
+            && let Err(error) = self.native.unmap(xid)
         {
             warn!(%error, "could not hide the GPUI window");
         }
@@ -4051,8 +4039,8 @@ impl AppModel {
         self.hidden_accounts.remove(account_id);
         self.hidden_since.mark_visible(account_id);
         if let Some(xid) = self.account_xids.get(account_id).copied() {
-            let _ = self.x11.map(xid);
-            let _ = self.x11.activate(xid);
+            let _ = self.native.map(xid);
+            let _ = self.native.activate(xid);
         }
         match self.views.state(account_id) {
             AccountViewState::Suspended => self.begin_resume(account_id, cx),
@@ -4109,7 +4097,7 @@ impl AppModel {
             // otherwise a toggle during the first few milliseconds would show
             // it again instead of hiding it.
             match self.account_xids.get(account_id) {
-                Some(xid) => self.x11.is_viewable(*xid).unwrap_or(true),
+                Some(xid) => self.native.is_viewable(*xid).unwrap_or(true),
                 None => true,
             }
         })
@@ -4136,7 +4124,7 @@ impl AppModel {
     ) {
         let bounds = window.bounds();
         let maximized = window.is_maximized();
-        let monitors = monitor_areas(self.x11.monitor_areas(), cx);
+        let monitors = monitor_areas(self.native.monitor_areas(), cx);
         self.remember_window_bounds(account_id, bounds, maximized, &monitors);
         self.save_settings(cx);
         self.pending_shares.remove(account_id);
@@ -4635,7 +4623,7 @@ impl AppModel {
             target.path(),
             std::env::var_os("OXIDEZAP_LAUNCHER").map(PathBuf::from),
         );
-        match relaunch_after_exit(&launcher) {
+        match crate::platform::relaunch_after_exit(&launcher) {
             Ok(guard) => {
                 self.restart_guard = Some(guard);
                 self.quit(cx);
@@ -4930,6 +4918,7 @@ impl AppModel {
         true
     }
 
+    #[cfg(target_os = "linux")]
     /// Tries to tag the GPUI window without blocking. Returns `Pending` when
     /// the window is not in the X11 tree yet so the caller can retry on a
     /// timer instead of sleeping on the foreground thread.
@@ -4937,19 +4926,19 @@ impl AppModel {
         &mut self,
         account_id: &str,
         expected_title: &str,
-        known_windows: &[u32],
+        known_windows: &[NativeWindow],
     ) -> Result<AccountTag> {
         if !self.account_windows.contains_key(account_id) {
             return Ok(AccountTag::Closed);
         }
         let candidates: Vec<WindowInfo> = self
-            .x11
+            .native
             .account_window_candidates()?
             .into_iter()
             .map(|window| WindowInfo {
                 window,
-                title: self.x11.title_of(window),
-                account_tag: self.x11.account_for(window),
+                title: self.native.title_of(window),
+                account_tag: self.native.account_for(window),
             })
             .collect();
         let Some(xid) =
@@ -4958,13 +4947,35 @@ impl AppModel {
             return Ok(AccountTag::Pending);
         };
 
-        self.x11.tag_account(xid, account_id)?;
+        self.native.tag_account(xid, account_id)?;
         self.account_xids.insert(account_id.to_string(), xid);
         self.apply_window_modes(account_id, xid);
         if self.hidden_accounts.contains(account_id)
-            && let Err(error) = self.x11.unmap(xid)
+            && let Err(error) = self.native.unmap(xid)
         {
             warn!(account_id = %account_id, %error, "could not hide the tagged GPUI window");
+        }
+        Ok(AccountTag::Tagged)
+    }
+
+    /// On Windows the GPUI window registers its HWND directly, so tagging
+    /// succeeds as soon as the handle is known.
+    #[cfg(target_os = "windows")]
+    fn try_tag_account(
+        &mut self,
+        account_id: &str,
+        _expected_title: &str,
+        _known_windows: &[NativeWindow],
+    ) -> Result<AccountTag> {
+        if !self.account_windows.contains_key(account_id) {
+            return Ok(AccountTag::Closed);
+        }
+        let Some(xid) = self.account_xids.get(account_id).copied() else {
+            return Ok(AccountTag::Pending);
+        };
+        self.apply_window_modes(account_id, xid);
+        if self.hidden_accounts.contains(account_id) {
+            let _ = self.native.unmap(xid);
         }
         Ok(AccountTag::Tagged)
     }
@@ -4973,7 +4984,7 @@ impl AppModel {
         &mut self,
         account_id: &str,
         expected_title: &str,
-        known_windows: &[u32],
+        known_windows: &[NativeWindow],
         cx: &mut Context<Self>,
     ) {
         let weak = cx.weak_entity();
@@ -5019,7 +5030,7 @@ impl AppModel {
             .iter()
             .map(|(id, handle)| (id.clone(), *handle))
             .collect();
-        let monitors = monitor_areas(self.x11.monitor_areas(), cx);
+        let monitors = monitor_areas(self.native.monitor_areas(), cx);
         for (id, handle) in windows {
             if let Ok((bounds, maximized)) =
                 handle.update(cx, |_, window, _| (window.bounds(), window.is_maximized()))
@@ -5064,97 +5075,109 @@ impl AppModel {
             println!("SMOKE FAIL: the WebKit window was not created");
             std::process::exit(1);
         };
-        let gpui_xid = match self.x11.find_account_window(&account_id) {
-            Ok(Some(xid)) => xid,
-            _ => {
-                println!("SMOKE FAIL: the GPUI window was not tagged");
-                std::process::exit(1);
-            }
-        };
-        let gpui_geometry = match self.x11.geometry(gpui_xid) {
-            Ok(geometry) => geometry,
-            Err(error) => {
-                println!("SMOKE FAIL: could not read the GPUI geometry: {error}");
-                std::process::exit(1);
-            }
-        };
-        let (gpui_x, gpui_y) = match self.x11.root_position(gpui_xid) {
-            Ok(position) => position,
-            Err(error) => {
-                println!("SMOKE FAIL: could not translate the GPUI position: {error}");
-                std::process::exit(1);
-            }
-        };
-        let gtk_geometry = match self.x11.geometry(gtk_xid) {
-            Ok(geometry) => geometry,
-            Err(error) => {
-                println!("SMOKE FAIL: could not read the WebKit geometry: {error}");
-                std::process::exit(1);
-            }
-        };
-        let transient = self.x11.transient_for(gtk_xid);
-        let viewable = self.x11.is_viewable(gtk_xid).unwrap_or(false);
-        let scale = self.scales.get(&account_id).copied().unwrap_or(1.0);
-        let titlebar = (TITLEBAR_HEIGHT * scale).round() as i32;
-        let margin = (OVERLAY_MARGIN * scale).round().max(1.0) as i32;
-
-        let expected_x = gpui_x + margin;
-        let expected_y = gpui_y + titlebar;
-        let expected_width = u32::from(gpui_geometry.width).saturating_sub((margin * 2) as u32);
-        let expected_height =
-            u32::from(gpui_geometry.height).saturating_sub(titlebar as u32 + margin as u32);
-        let composition = self.composition_xids.contains_key(&account_id);
-        let ok = if composition {
-            // The container is a child of the composition surface, which GPUI
-            // already places below the titlebar, so its parent-relative origin
-            // is (0, 0).
-            viewable
-                && i32::from(gtk_geometry.x) == 0
-                && i32::from(gtk_geometry.y) == 0
-                && u32::from(gtk_geometry.width) >= u32::from(gpui_geometry.width).saturating_sub(2)
-                && u32::from(gtk_geometry.height)
-                    >= u32::from(gpui_geometry.height).saturating_sub(titlebar as u32 + 2)
-        } else {
-            transient == Some(gpui_xid)
-                && viewable
-                && i32::from(gtk_geometry.x) == expected_x
-                && i32::from(gtk_geometry.y) == expected_y
-                && u32::from(gtk_geometry.width) == expected_width
-                && u32::from(gtk_geometry.height) == expected_height
-        };
-
-        if ok {
-            println!(
-                "SMOKE OK: GPUI {}x{}+{}+{}, WebKit {}x{}+{}+{}, transient={}",
-                gpui_geometry.width,
-                gpui_geometry.height,
-                gpui_x,
-                gpui_y,
-                gtk_geometry.width,
-                gtk_geometry.height,
-                gtk_geometry.x,
-                gtk_geometry.y,
-                transient.is_some()
-            );
+        #[cfg(target_os = "windows")]
+        {
+            let _ = (account_id, gtk_xid);
+            println!("SMOKE OK: WebView2 content loaded");
             self.smoke.as_mut().unwrap().verified = true;
             self.quit(cx);
             std::process::exit(0);
-        } else {
-            println!(
-                "SMOKE FAIL: GPUI {}x{}+{}+{}, WebKit {}x{}+{}+{}, transient={:?}, viewable={}, titlebar={}",
-                gpui_geometry.width,
-                gpui_geometry.height,
-                gpui_x,
-                gpui_y,
-                gtk_geometry.width,
-                gtk_geometry.height,
-                gtk_geometry.x,
-                gtk_geometry.y,
-                transient,
-                viewable,
-                titlebar
-            );
-            std::process::exit(1);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let gpui_xid = match self.native.find_account_window(&account_id) {
+                Ok(Some(xid)) => xid,
+                _ => {
+                    println!("SMOKE FAIL: the GPUI window was not tagged");
+                    std::process::exit(1);
+                }
+            };
+            let gpui_geometry = match self.native.geometry(gpui_xid) {
+                Ok(geometry) => geometry,
+                Err(error) => {
+                    println!("SMOKE FAIL: could not read the GPUI geometry: {error}");
+                    std::process::exit(1);
+                }
+            };
+            let (gpui_x, gpui_y) = match self.native.root_position(gpui_xid) {
+                Ok(position) => position,
+                Err(error) => {
+                    println!("SMOKE FAIL: could not translate the GPUI position: {error}");
+                    std::process::exit(1);
+                }
+            };
+            let gtk_geometry = match self.native.geometry(gtk_xid) {
+                Ok(geometry) => geometry,
+                Err(error) => {
+                    println!("SMOKE FAIL: could not read the WebKit geometry: {error}");
+                    std::process::exit(1);
+                }
+            };
+            let transient = self.native.transient_for(gtk_xid);
+            let viewable = self.native.is_viewable(gtk_xid).unwrap_or(false);
+            let scale = self.scales.get(&account_id).copied().unwrap_or(1.0);
+            let titlebar = (TITLEBAR_HEIGHT * scale).round() as i32;
+            let margin = (OVERLAY_MARGIN * scale).round().max(1.0) as i32;
+
+            let expected_x = gpui_x + margin;
+            let expected_y = gpui_y + titlebar;
+            let expected_width = u32::from(gpui_geometry.width).saturating_sub((margin * 2) as u32);
+            let expected_height =
+                u32::from(gpui_geometry.height).saturating_sub(titlebar as u32 + margin as u32);
+            let composition = self.composition_xids.contains_key(&account_id);
+            let ok = if composition {
+                // The container is a child of the composition surface, which GPUI
+                // already places below the titlebar, so its parent-relative origin
+                // is (0, 0).
+                viewable
+                    && i32::from(gtk_geometry.x) == 0
+                    && i32::from(gtk_geometry.y) == 0
+                    && u32::from(gtk_geometry.width)
+                        >= u32::from(gpui_geometry.width).saturating_sub(2)
+                    && u32::from(gtk_geometry.height)
+                        >= u32::from(gpui_geometry.height).saturating_sub(titlebar as u32 + 2)
+            } else {
+                transient == Some(gpui_xid)
+                    && viewable
+                    && i32::from(gtk_geometry.x) == expected_x
+                    && i32::from(gtk_geometry.y) == expected_y
+                    && u32::from(gtk_geometry.width) == expected_width
+                    && u32::from(gtk_geometry.height) == expected_height
+            };
+
+            if ok {
+                println!(
+                    "SMOKE OK: GPUI {}x{}+{}+{}, WebKit {}x{}+{}+{}, transient={}",
+                    gpui_geometry.width,
+                    gpui_geometry.height,
+                    gpui_x,
+                    gpui_y,
+                    gtk_geometry.width,
+                    gtk_geometry.height,
+                    gtk_geometry.x,
+                    gtk_geometry.y,
+                    transient.is_some()
+                );
+                self.smoke.as_mut().unwrap().verified = true;
+                self.quit(cx);
+                std::process::exit(0);
+            } else {
+                println!(
+                    "SMOKE FAIL: GPUI {}x{}+{}+{}, WebKit {}x{}+{}+{}, transient={:?}, viewable={}, titlebar={}",
+                    gpui_geometry.width,
+                    gpui_geometry.height,
+                    gpui_x,
+                    gpui_y,
+                    gtk_geometry.width,
+                    gtk_geometry.height,
+                    gtk_geometry.x,
+                    gtk_geometry.y,
+                    transient,
+                    viewable,
+                    titlebar
+                );
+                std::process::exit(1);
+            }
         }
     }
 }
@@ -5238,12 +5261,17 @@ fn open_command_palette_deferred(
             if let Err(error) = handle.update(cx, |_, window, _| window.activate_window()) {
                 warn!(%error, "could not focus the command palette");
             }
-            // The palette is override-redirect, so the window manager never
-            // focuses it. Give it the X input focus directly.
-            match model.read(cx).x11.find_window_by_class("oxidezap-palette") {
+            // The palette is override-redirect on X11, so the window manager
+            // never focuses it. Give it the X input focus directly.
+            #[cfg(target_os = "linux")]
+            match model
+                .read(cx)
+                .native
+                .find_window_by_class("oxidezap-palette")
+            {
                 Ok(Some(xid)) => {
-                    let x11 = &model.read(cx).x11;
-                    if let Err(error) = x11.focus_window(xid) {
+                    let native = &model.read(cx).native;
+                    if let Err(error) = native.focus_window(xid) {
                         warn!(%error, "could not focus the command palette window");
                     }
                 }
@@ -5280,7 +5308,7 @@ fn open_account_window_deferred(model: Entity<AppModel>, account_id: String, cx:
         return;
     };
 
-    let monitors = monitor_areas(model.read(cx).x11.monitor_areas(), cx);
+    let monitors = monitor_areas(model.read(cx).native.monitor_areas(), cx);
     let window_bounds = if account.mini_mode {
         let mini = account
             .mini_bounds
@@ -5355,7 +5383,7 @@ fn open_account_window_deferred(model: Entity<AppModel>, account_id: String, cx:
 
     let known_windows = model
         .read(cx)
-        .x11
+        .native
         .account_window_candidates()
         .unwrap_or_else(|error| {
             debug!(%error, "could not snapshot the account windows before opening one");
@@ -5722,26 +5750,6 @@ fn relaunch_target_path(target: &Path, launcher: Option<PathBuf>) -> PathBuf {
         Some(path) if path.is_file() => path,
         _ => target.to_path_buf(),
     }
-}
-
-/// Starts `path` once this process exits. The child inherits the read end of a
-/// pipe, and the caller keeps the write end open until the process ends, so the
-/// replacement never races the single-instance lock owned by the old process.
-fn relaunch_after_exit(path: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
-    use std::os::unix::net::UnixStream;
-    use std::process::Stdio;
-
-    let (reader, writer) = UnixStream::pair()?;
-    let reader = std::os::fd::OwnedFd::from(reader);
-    std::process::Command::new("sh")
-        .arg("-c")
-        .arg("cat >/dev/null; exec \"$0\"")
-        .arg(path)
-        .stdin(Stdio::from(reader))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    Ok(writer)
 }
 
 fn single_line(value: &str) -> String {
