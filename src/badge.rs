@@ -1,22 +1,32 @@
+#[cfg(target_os = "linux")]
 use std::collections::HashMap;
+#[cfg(target_os = "linux")]
 use std::thread::JoinHandle;
 
+#[cfg(target_os = "linux")]
 use crossbeam_channel::{Sender, bounded};
+#[cfg(target_os = "linux")]
 use tracing::{debug, warn};
+#[cfg(target_os = "linux")]
 use zbus::zvariant::Value;
 
+#[cfg(target_os = "linux")]
 pub const LAUNCHER_ENTRY_PATH: &str = "/com/canonical/Unity/LauncherEntry";
+#[cfg(target_os = "linux")]
 pub const LAUNCHER_ENTRY_INTERFACE: &str = "com.canonical.Unity.LauncherEntry";
+#[cfg(target_os = "linux")]
 pub const APP_URI: &str = "application://oxidezap.desktop";
 
 /// Publishes the unread count through the Unity LauncherEntry D-Bus API, which
 /// is understood by Unity, KDE, and several other Linux desktops. Failures are
 /// non-fatal: the tray tooltip is always available.
+#[cfg(target_os = "linux")]
 pub struct Badge {
     tx: Sender<u32>,
     _thread: JoinHandle<()>,
 }
 
+#[cfg(target_os = "linux")]
 impl Badge {
     pub fn start() -> Self {
         let (tx, rx) = bounded::<u32>(8);
@@ -58,4 +68,18 @@ impl Badge {
     pub fn set(&self, count: u32) {
         let _ = self.tx.try_send(count);
     }
+}
+
+/// Windows taskbar badges need an HWND owned by the shell integration layer;
+/// the tray icon and tooltip already carry unread state, so this stays a no-op.
+#[cfg(target_os = "windows")]
+pub struct Badge;
+
+#[cfg(target_os = "windows")]
+impl Badge {
+    pub fn start() -> Self {
+        Self
+    }
+
+    pub fn set(&self, _count: u32) {}
 }

@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -749,9 +750,16 @@ fn binary_architecture(architecture: &str) -> Option<&str> {
         .then_some(architecture)
 }
 
-fn tarball_asset_suffix(architecture: &str) -> Option<String> {
+fn binary_asset_suffix(architecture: &str) -> Option<String> {
     let architecture = binary_architecture(architecture)?;
-    Some(format!("-{architecture}-linux.tar.gz"))
+    #[cfg(unix)]
+    {
+        Some(format!("-{architecture}-linux.tar.gz"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Some(format!("-{architecture}-windows.zip"))
+    }
 }
 
 fn plan_install(
@@ -772,7 +780,7 @@ fn plan_install(
         }
         UpdateTarget::Binary { .. } => {
             let suffix =
-                tarball_asset_suffix(&environment.architecture).ok_or(InstallFailure::NoAsset)?;
+                binary_asset_suffix(&environment.architecture).ok_or(InstallFailure::NoAsset)?;
             format!("oxidezap-{tag}{suffix}")
         }
     };
@@ -853,7 +861,7 @@ fn run_install(
         UpdateTarget::AppImage { path } => copy_file_to_executable(path, &asset_path),
         UpdateTarget::Binary { path } => {
             let suffix =
-                tarball_asset_suffix(&environment.architecture).ok_or(InstallFailure::NoAsset)?;
+                binary_asset_suffix(&environment.architecture).ok_or(InstallFailure::NoAsset)?;
             let stem = plan
                 .asset_name
                 .strip_suffix(&suffix)
@@ -967,6 +975,7 @@ fn copy_bounded(
 /// Creates a fresh exclusive temporary executable beside destination, runs
 /// write into it, fsyncs, and atomically renames it over the target. A
 /// pre-existing symlink or partial file is never followed or overwritten.
+#[cfg(unix)]
 fn with_temp_executable(
     destination: &Path,
     write: impl FnOnce(&mut fs::File) -> Result<(), InstallFailure>,
@@ -995,7 +1004,54 @@ fn with_temp_executable(
     result
 }
 
-#[cfg(test)]
+/// Windows cannot overwrite a running executable in place. The old file is
+/// moved aside, the new executable is renamed into position, and the old
+/// file is removed once the running process exits (or on the next update).
+#[cfg(target_os = "windows")]
+fn with_temp_executable(
+    destination: &Path,
+    write: impl FnOnce(&mut fs::File) -> Result<(), InstallFailure>,
+) -> Result<(), InstallFailure> {
+    let directory = destination.parent().ok_or(InstallFailure::Install)?;
+    let temporary = directory.join(format!(".oxidezap-update-{}.exe", Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = options
+        .open(&temporary)
+        .map_err(|_| InstallFailure::Install)?;
+    let write_result = write(&mut file).and_then(|()| {
+        file.sync_all().map_err(|_| InstallFailure::Install)?;
+        drop(file);
+        Ok(())
+    });
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    let backup = directory.join(format!(".oxidezap-old-{}.exe", Uuid::new_v4()));
+    let moved_old = if destination.exists() {
+        fs::rename(destination, &backup).map_err(|_| InstallFailure::Install)
+    } else {
+        Ok(())
+    };
+    if moved_old.is_err() {
+        let _ = fs::remove_file(&temporary);
+        return moved_old;
+    }
+    match fs::rename(&temporary, destination) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(_) => {
+            let _ = fs::rename(&backup, destination);
+            let _ = fs::remove_file(&temporary);
+            Err(InstallFailure::Install)
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
 fn write_executable(destination: &Path, bytes: &[u8]) -> Result<(), InstallFailure> {
     with_temp_executable(destination, |file| {
         file.write_all(bytes).map_err(|_| InstallFailure::Install)
@@ -1014,6 +1070,7 @@ fn copy_file_to_executable(destination: &Path, source: &Path) -> Result<(), Inst
 /// Streams the exact named tarball member straight into the replacement
 /// executable, so the archive or binary is never held in memory. The stream
 /// must start with the ELF magic and stay under the asset size limit.
+#[cfg(unix)]
 fn extract_binary_to_executable(
     archive: &Path,
     stem: &str,
@@ -1055,6 +1112,40 @@ fn extract_binary_to_executable(
         return Err(InstallFailure::Extract);
     }
     Ok(())
+}
+
+/// Extracts `<stem>/oxidezap.exe` from the release zip into the replacement
+/// executable. The member is bounded and must carry the PE `MZ` magic.
+#[cfg(target_os = "windows")]
+fn extract_binary_to_executable(
+    archive: &Path,
+    stem: &str,
+    destination: &Path,
+) -> Result<(), InstallFailure> {
+    let file = fs::File::open(archive).map_err(|_| InstallFailure::Extract)?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|_| InstallFailure::Extract)?;
+    let member = format!("{stem}/oxidezap.exe");
+    let mut entry = archive
+        .by_name(&member)
+        .map_err(|_| InstallFailure::Extract)?;
+    if entry.size() > MAX_ASSET_BYTES {
+        return Err(InstallFailure::Extract);
+    }
+    with_temp_executable(destination, |output| {
+        let mut magic = [0u8; 2];
+        entry
+            .read_exact(&mut magic)
+            .map_err(|_| InstallFailure::Extract)?;
+        if magic != *b"MZ" {
+            return Err(InstallFailure::Extract);
+        }
+        output
+            .write_all(&magic)
+            .map_err(|_| InstallFailure::Extract)?;
+        copy_bounded(&mut entry, output, MAX_ASSET_BYTES.saturating_sub(2))
+            .map(|_| ())
+            .map_err(|_| InstallFailure::Extract)
+    })
 }
 
 fn directory_is_writable(directory: &Path) -> bool {
@@ -1182,13 +1273,13 @@ fn wget_to(url: &str, destination: &Path) -> Option<()> {
         .ok()?;
     let mut stdout = child.stdout.take()?;
     let copied = (|| -> Option<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(destination)
-            .ok()?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            options.mode(0o600);
+        }
+        let mut file = options.open(destination).ok()?;
         let total = copy_bounded(&mut stdout, &mut file, MAX_ASSET_BYTES).ok()?;
         (total > 0).then_some(())
     })();

@@ -2,12 +2,17 @@ use std::fmt;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::Duration;
+#[cfg(target_os = "windows")]
+use uds_windows::{UnixListener, UnixStream};
 
 use anyhow::{Context, Result, bail};
 use crossbeam_channel::{Sender, bounded};
@@ -335,6 +340,7 @@ pub struct InstanceLock {
 /// crashed process cannot leave a lock that blocks the next start. The socket
 /// alone is not enough: two processes can both observe a missing socket and
 /// race to bind it, which produced two application windows.
+#[cfg(unix)]
 pub fn acquire_lock(path: &Path) -> Result<Option<InstanceLock>> {
     let file = fs::OpenOptions::new()
         .create(true)
@@ -361,6 +367,35 @@ pub fn acquire_lock(path: &Path) -> Result<Option<InstanceLock>> {
         return Ok(None);
     }
     Err(error).with_context(|| format!("could not lock {}", path.display()))
+}
+
+#[cfg(target_os = "windows")]
+pub fn acquire_lock(path: &Path) -> Result<Option<InstanceLock>> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    if let Ok(metadata) = fs::symlink_metadata(path)
+        && (metadata.file_type().is_symlink() || !metadata.is_file())
+    {
+        bail!("refusing an unsafe instance lock {}", path.display());
+    }
+    let opened = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(path);
+    match opened {
+        Ok(file) => Ok(Some(InstanceLock { _file: file })),
+        Err(error)
+            if error.raw_os_error() == Some(32)
+                || error.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error)
+            .with_context(|| format!("could not open the instance lock {}", path.display())),
+    }
 }
 
 pub struct InstanceListener {
@@ -462,6 +497,7 @@ pub fn listen(path: &Path, tx: Sender<InstanceRequest>) -> Result<InstanceListen
             path.display()
         )
     })?;
+    #[cfg(unix)]
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     let path = path.to_path_buf();
     let thread = std::thread::Builder::new()

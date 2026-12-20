@@ -442,6 +442,70 @@ impl X11 {
         Ok(())
     }
 
+    /// Adds or removes up to two EWMH `_NET_WM_STATE` states through a
+    /// client message to the root window.
+    fn set_wm_state(
+        &self,
+        window: Window,
+        enabled: bool,
+        first: &[u8],
+        second: Option<&[u8]>,
+    ) -> Result<()> {
+        let state_atom = self
+            .conn
+            .intern_atom(false, b"_NET_WM_STATE")?
+            .reply()?
+            .atom;
+        let first_atom = self.conn.intern_atom(false, first)?.reply()?.atom;
+        let second_atom = match second {
+            Some(name) => self.conn.intern_atom(false, name)?.reply()?.atom,
+            None => 0,
+        };
+        let action = u32::from(enabled);
+        let event = ClientMessageEvent::new(
+            32,
+            window,
+            state_atom,
+            [action, first_atom, second_atom, 1, 0],
+        );
+        self.conn.send_event(
+            false,
+            self.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            event,
+        )?;
+        self.conn.flush()?;
+        Ok(())
+    }
+
+    pub fn set_always_on_top(&self, window: Window, enabled: bool) -> Result<()> {
+        self.set_wm_state(window, enabled, b"_NET_WM_STATE_ABOVE", None)
+    }
+
+    pub fn leave_maximized(&self, window: Window) -> Result<()> {
+        self.set_wm_state(
+            window,
+            false,
+            b"_NET_WM_STATE_MAXIMIZED_VERT",
+            Some(b"_NET_WM_STATE_MAXIMIZED_HORZ"),
+        )
+    }
+
+    pub fn set_window_min_size(&self, window: Window, width: f32, height: f32) -> Result<()> {
+        use x11rb::properties::WmSizeHints;
+
+        let mut hints = WmSizeHints::get_normal_hints(&self.conn, window)?
+            .reply()?
+            .unwrap_or_default();
+        hints.min_size = Some((
+            width.round().max(1.0) as i32,
+            height.round().max(1.0) as i32,
+        ));
+        hints.set_normal_hints(&self.conn, window)?.check()?;
+        self.conn.flush()?;
+        Ok(())
+    }
+
     pub fn raise(&self, window: Window) -> Result<()> {
         self.conn.configure_window(
             window,

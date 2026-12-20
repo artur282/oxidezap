@@ -1585,6 +1585,7 @@ pub fn test_proxy_connection(proxy: &ProxySettings) -> Result<String, String> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn system_proxy_uris() -> Result<Vec<String>, String> {
     use gtk::gio::prelude::ProxyResolverExt;
 
@@ -1598,6 +1599,57 @@ fn system_proxy_uris() -> Result<Vec<String>, String> {
             )
         })?;
     Ok(uris.iter().map(ToString::to_string).collect())
+}
+
+#[cfg(target_os = "windows")]
+fn system_proxy_uris() -> Result<Vec<String>, String> {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(key) =
+        hkcu.open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
+    else {
+        return Ok(Vec::new());
+    };
+    let enabled: u32 = key.get_value("ProxyEnable").unwrap_or(0);
+    if enabled == 0 {
+        return Ok(Vec::new());
+    }
+    let server: String = key.get_value("ProxyServer").unwrap_or_default();
+    let server = server.trim();
+    if server.is_empty() {
+        return Ok(Vec::new());
+    }
+    let endpoint = server
+        .split(';')
+        .find_map(|part| {
+            let part = part.trim();
+            if let Some((scheme, value)) = part.split_once('=')
+                && scheme.eq_ignore_ascii_case("https")
+            {
+                return Some(value.to_string());
+            }
+            None
+        })
+        .or_else(|| {
+            server.split(';').find_map(|part| {
+                let part = part.trim();
+                if let Some((scheme, value)) = part.split_once('=') {
+                    scheme
+                        .eq_ignore_ascii_case("http")
+                        .then(|| value.to_string())
+                } else if !part.is_empty() {
+                    Some(part.to_string())
+                } else {
+                    None
+                }
+            })
+        });
+    match endpoint {
+        Some(endpoint) if !endpoint.is_empty() => Ok(vec![format!("http://{endpoint}")]),
+        _ => Ok(Vec::new()),
+    }
 }
 
 fn probe_endpoint(endpoint: &ProxyEndpoint) -> Result<String, String> {
@@ -2438,6 +2490,7 @@ fn unix_seconds(now: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(unix)]
 fn local_now(now: SystemTime) -> Option<LocalDateTime> {
     let seconds = i64::try_from(unix_seconds(now)).ok()?;
     let seconds: libc::time_t = seconds as libc::time_t;
@@ -2464,6 +2517,7 @@ fn local_now(now: SystemTime) -> Option<LocalDateTime> {
 /// the desktop timezone and DST rules. A time that falls in a DST gap is
 /// normalized forward by libc; an ambiguous repeated time resolves to the
 /// first occurrence.
+#[cfg(unix)]
 fn local_time_at(day_number: i64, minutes: u32) -> Option<SystemTime> {
     let (year, month, day) = civil_from_days(day_number);
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -2478,6 +2532,83 @@ fn local_time_at(day_number: i64, minutes: u32) -> Option<SystemTime> {
     if seconds == -1 {
         return None;
     }
+    UNIX_EPOCH.checked_add(Duration::from_secs(u64::try_from(seconds).ok()?))
+}
+
+#[cfg(target_os = "windows")]
+fn local_now(now: SystemTime) -> Option<LocalDateTime> {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+
+    let seconds = unix_seconds(now);
+    let day_number = (seconds / 86_400) as i64;
+    let remainder = seconds % 86_400;
+    let (year, month, day) = civil_from_days(day_number);
+    let utc = SYSTEMTIME {
+        wYear: u16::try_from(year).ok()?,
+        wMonth: u16::try_from(month).ok()?,
+        wDayOfWeek: 0,
+        wDay: u16::try_from(day).ok()?,
+        wHour: u16::try_from(remainder / 3_600).ok()?,
+        wMinute: u16::try_from((remainder % 3_600) / 60).ok()?,
+        wSecond: u16::try_from(remainder % 60).ok()?,
+        wMilliseconds: 0,
+    };
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: both pointers are valid SYSTEMTIME values for the call.
+    let converted = unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) };
+    if converted == 0 {
+        return None;
+    }
+    let year = i64::from(local.wYear);
+    let month = u32::from(local.wMonth);
+    let day = u32::from(local.wDay);
+    let local_day = days_from_civil(year, month, day);
+    Some(LocalDateTime {
+        year,
+        month,
+        day,
+        hour: u32::from(local.wHour),
+        minute: u32::from(local.wMinute),
+        day_number: local_day,
+        weekday: weekday_for_day(local_day),
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn local_time_at(day_number: i64, minutes: u32) -> Option<SystemTime> {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::Time::TzSpecificLocalTimeToSystemTime;
+
+    let (year, month, day) = civil_from_days(day_number);
+    let local = SYSTEMTIME {
+        wYear: u16::try_from(year).ok()?,
+        wMonth: u16::try_from(month).ok()?,
+        wDayOfWeek: 0,
+        wDay: u16::try_from(day).ok()?,
+        wHour: u16::try_from(minutes / 60).ok()?,
+        wMinute: u16::try_from(minutes % 60).ok()?,
+        wSecond: 0,
+        wMilliseconds: 0,
+    };
+    let mut utc = SYSTEMTIME::default();
+    // SAFETY: both pointers are valid SYSTEMTIME values for the call.
+    let converted = unsafe { TzSpecificLocalTimeToSystemTime(std::ptr::null(), &local, &mut utc) };
+    if converted == 0 {
+        return None;
+    }
+    let days = days_from_civil(
+        i64::from(utc.wYear),
+        u32::from(utc.wMonth),
+        u32::from(utc.wDay),
+    );
+    if days < 0 {
+        return None;
+    }
+    let seconds = days * 86_400
+        + i64::from(utc.wHour) * 3_600
+        + i64::from(utc.wMinute) * 60
+        + i64::from(utc.wSecond);
     UNIX_EPOCH.checked_add(Duration::from_secs(u64::try_from(seconds).ok()?))
 }
 

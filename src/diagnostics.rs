@@ -182,26 +182,11 @@ pub fn collect(context: &DiagnosticsContext) -> DiagnosticsReport {
         },
         ReportSection {
             title: "System",
-            rows: vec![
-                row("Distribution", os_name()),
-                row("Kernel", kernel_version()),
-                row("Architecture", std::env::consts::ARCH.to_string()),
-                row("CPU", cpu_summary()),
-                row("Memory", memory_summary()),
-                row("GTK", gtk_version()),
-                row("WebKitGTK", webkit_version()),
-            ],
+            rows: system_section_rows(),
         },
         ReportSection {
             title: "Session",
-            rows: vec![
-                row("Type", session_type()),
-                row("Desktop", desktop_name()),
-                row("DISPLAY", env_flag("DISPLAY")),
-                row("WAYLAND_DISPLAY", env_flag("WAYLAND_DISPLAY")),
-                row("GDK_BACKEND", gdk_backend()),
-                row("WebKit environment", webkit_env_names()),
-            ],
+            rows: session_section_rows(),
         },
         ReportSection {
             title: "Settings",
@@ -443,6 +428,80 @@ fn runtime_rows(runtime: &RuntimeSummary) -> Vec<ReportRow> {
     ]
 }
 
+#[cfg(target_os = "linux")]
+fn system_section_rows() -> Vec<ReportRow> {
+    vec![
+        row("Distribution", os_name()),
+        row("Kernel", kernel_version()),
+        row("Architecture", std::env::consts::ARCH.to_string()),
+        row("CPU", cpu_summary()),
+        row("Memory", memory_summary()),
+        row("GTK", gtk_version()),
+        row("WebKitGTK", webkit_version()),
+    ]
+}
+
+#[cfg(target_os = "linux")]
+fn session_section_rows() -> Vec<ReportRow> {
+    vec![
+        row("Type", session_type()),
+        row("Desktop", desktop_name()),
+        row("DISPLAY", env_flag("DISPLAY")),
+        row("WAYLAND_DISPLAY", env_flag("WAYLAND_DISPLAY")),
+        row("GDK_BACKEND", gdk_backend()),
+        row("WebKit environment", webkit_env_names()),
+    ]
+}
+
+#[cfg(target_os = "windows")]
+fn system_section_rows() -> Vec<ReportRow> {
+    vec![
+        row("Distribution", os_name()),
+        row("Kernel", kernel_version()),
+        row("Architecture", std::env::consts::ARCH.to_string()),
+        row("CPU", cpu_summary()),
+        row("Memory", memory_summary()),
+        row("WebView2", webview_version_text()),
+    ]
+}
+
+#[cfg(target_os = "windows")]
+fn session_section_rows() -> Vec<ReportRow> {
+    vec![
+        row("Type", "Windows desktop".to_string()),
+        row("Desktop", desktop_name()),
+        row("PROGRAMDATA", env_flag("PROGRAMDATA")),
+        row("LOCALAPPDATA", env_flag("LOCALAPPDATA")),
+        row("WebView2 version", webview_version_text()),
+    ]
+}
+
+#[cfg(target_os = "windows")]
+fn webview_version_text() -> String {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+    const WEBVIEW2_CLIENT: &str = "SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+    const WEBVIEW2_CLIENT_64: &str =
+        "SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+    for (root, path) in [
+        (HKEY_LOCAL_MACHINE, WEBVIEW2_CLIENT),
+        (HKEY_LOCAL_MACHINE, WEBVIEW2_CLIENT_64),
+        (
+            HKEY_CURRENT_USER,
+            "Software\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+        ),
+    ] {
+        if let Ok(key) = RegKey::predef(root).open_subkey(path)
+            && let Ok(version) = key.get_value::<String, _>("pv")
+            && !version.trim().is_empty()
+        {
+            return version;
+        }
+    }
+    "not installed".to_string()
+}
+
 fn on_off(value: bool) -> &'static str {
     if value { "on" } else { "off" }
 }
@@ -455,6 +514,7 @@ fn env_flag(name: &str) -> &'static str {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn session_type() -> String {
     match std::env::var("XDG_SESSION_TYPE") {
         Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
@@ -476,6 +536,7 @@ fn session_type() -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn desktop_name() -> String {
     for name in [
         "XDG_CURRENT_DESKTOP",
@@ -492,6 +553,7 @@ fn desktop_name() -> String {
     "unknown".to_string()
 }
 
+#[cfg(target_os = "linux")]
 fn gdk_backend() -> String {
     match std::env::var("GDK_BACKEND") {
         Ok(value) => {
@@ -506,6 +568,7 @@ fn gdk_backend() -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn webkit_env_names() -> String {
     let mut names: Vec<String> = std::env::vars_os()
         .filter_map(|(key, _)| key.into_string().ok())
@@ -519,6 +582,7 @@ fn webkit_env_names() -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn gtk_version() -> String {
     format!(
         "{}.{}.{}",
@@ -528,6 +592,7 @@ fn gtk_version() -> String {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn webkit_version() -> String {
     // SAFETY: the WebKitGTK version getters only return library constants and
     // do not require GTK or WebKit to be initialized on the calling thread.
@@ -541,6 +606,7 @@ fn webkit_version() -> String {
     format!("{major}.{minor}.{micro}")
 }
 
+#[cfg(target_os = "linux")]
 fn os_name() -> String {
     std::fs::read_to_string("/etc/os-release")
         .ok()
@@ -549,6 +615,7 @@ fn os_name() -> String {
         .unwrap_or_else(|| format!("{} (unknown distribution)", std::env::consts::OS))
 }
 
+#[cfg(target_os = "linux")]
 fn parse_os_release(contents: &str) -> Option<String> {
     let mut name = None;
     let mut version = None;
@@ -571,6 +638,7 @@ fn parse_os_release(contents: &str) -> Option<String> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn kernel_version() -> String {
     std::fs::read_to_string("/proc/sys/kernel/osrelease")
         .map(|value| single_line(value.trim()))
@@ -579,12 +647,14 @@ fn kernel_version() -> String {
         .unwrap_or_else(|| "unavailable".to_string())
 }
 
+#[cfg(target_os = "linux")]
 fn cpu_summary() -> String {
     std::fs::read_to_string("/proc/cpuinfo")
         .map(|contents| cpu_summary_from(&contents))
         .unwrap_or_else(|_| "unavailable".to_string())
 }
 
+#[cfg(target_os = "linux")]
 fn cpu_summary_from(contents: &str) -> String {
     let mut model = None;
     let mut threads = 0;
@@ -606,12 +676,14 @@ fn cpu_summary_from(contents: &str) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn memory_summary() -> String {
     std::fs::read_to_string("/proc/meminfo")
         .map(|contents| memory_summary_from(&contents))
         .unwrap_or_else(|_| "unavailable".to_string())
 }
 
+#[cfg(target_os = "linux")]
 fn memory_summary_from(contents: &str) -> String {
     let total = contents.lines().find_map(|line| {
         let (key, value) = line.split_once(':')?;
@@ -624,6 +696,89 @@ fn memory_summary_from(contents: &str) -> String {
         Some(kibibytes) => format!("{:.1} GiB total", kibibytes as f64 / 1_048_576.0),
         None => "unavailable".to_string(),
     }
+}
+
+#[cfg(target_os = "windows")]
+fn desktop_name() -> String {
+    std::env::var("SESSIONNAME")
+        .map(|value| single_line(value.trim()))
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "interactive".to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn os_name() -> String {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let Ok(key) = hklm.open_subkey("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion") else {
+        return format!("Windows ({})", std::env::consts::OS);
+    };
+    let product: String = key
+        .get_value("ProductName")
+        .unwrap_or_else(|_| "Windows".to_string());
+    let version: String = key
+        .get_value("DisplayVersion")
+        .or_else(|_| key.get_value("ReleaseId"))
+        .unwrap_or_default();
+    let build: String = key.get_value("CurrentBuildNumber").unwrap_or_default();
+    let name = single_line(product.trim());
+    if !version.is_empty() && !build.is_empty() {
+        format!("{name} {version} (build {build})")
+    } else if !build.is_empty() {
+        format!("{name} (build {build})")
+    } else {
+        name
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn kernel_version() -> String {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let Ok(key) = hklm.open_subkey("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion") else {
+        return "unavailable".to_string();
+    };
+    let build: String = key.get_value("CurrentBuildNumber").unwrap_or_default();
+    let revision: u32 = key.get_value("UBR").unwrap_or(0);
+    if build.is_empty() {
+        "unavailable".to_string()
+    } else {
+        format!("Windows NT {build}.{revision}")
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn cpu_summary() -> String {
+    let model = std::env::var("PROCESSOR_IDENTIFIER")
+        .ok()
+        .map(|value| single_line(value.trim()))
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "unknown CPU".to_string());
+    match std::thread::available_parallelism() {
+        Ok(threads) => format!("{model} ({} threads)", threads.get()),
+        Err(_) => model,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn memory_summary() -> String {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: dwLength is initialized and the struct is valid for writing.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return "unavailable".to_string();
+    }
+    format!(
+        "{:.1} GiB total",
+        status.ullTotalPhys as f64 / 1_073_741_824.0
+    )
 }
 
 /// Flattens whitespace and control characters, then bounds the length so an

@@ -2,7 +2,7 @@
 name = "oxidezap"
 version = "1.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.92"
 description = "A lightweight, native WhatsApp Web desktop client for Linux, built with Rust and GPUI."
 license = "MIT"
 repository = "https://github.com/artur282/oxidezap"
@@ -23,17 +23,10 @@ argon2 = "0.6"
 base64 = "0.23"
 crossbeam-channel = "0.5"
 directories = "6"
-gdkx11 = "0.18"
-glib = "0.18"
-gpui = { package = "gpui-fast", version = "0.1.15", default-features = false, features = ["x11"] }
-gpui_platform = { package = "gpui-fast-platform", version = "0.1.15", default-features = false, features = ["x11"] }
-gtk = "0.18"
 image = { version = "0.25", default-features = false, features = ["png"] }
 include_dir = "0.7"
-ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
-libc = "0.2.183"
+keyring = "4.2.0"
 minisign-verify = "0.3.2"
-notify-rust = "4"
 open = "5"
 raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
@@ -46,10 +39,46 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-segmentation = "1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gdkx11 = "0.18"
+glib = "0.18"
+gpui = { package = "gpui-fast", version = "0.1.15", default-features = false, features = ["x11"] }
+gpui_platform = { package = "gpui-fast-platform", version = "0.1.15", default-features = false, features = ["x11"] }
+gtk = "0.18"
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+libc = "0.2.183"
+notify-rust = "4"
 webkit2gtk = { version = "2.0.2", features = ["v2_40"] }
 x11rb = { version = "0.14", features = ["randr", "screensaver"] }
 zbus = "5"
-keyring = "4.2.0"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui = { package = "gpui-fast", version = "0.1.15", default-features = false, features = ["windows-manifest"] }
+gpui_platform = { package = "gpui-fast-platform", version = "0.1.15", default-features = false }
+tray-icon = { version = "0.27.0", default-features = false }
+uds_windows = "1.2.1"
+windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications"] }
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_System_Com",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Ole",
+  "Win32_System_Power",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_System_Time",
+  "Win32_UI_Controls_Dialogs",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_WindowsAndMessaging",
+] }
+winreg = "0.56"
+wry = { version = "0.58.2", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -3,6 +3,7 @@ use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use crossbeam_channel::{Sender, unbounded};
+#[cfg(target_os = "linux")]
 use notify_rust::Hint;
 use tracing::warn;
 
@@ -189,8 +190,21 @@ impl NotificationQueue {
         let thread = std::thread::Builder::new()
             .name("oxidezap-notify".to_string())
             .spawn(move || {
+                #[cfg(target_os = "windows")]
+                let com_initialized = unsafe {
+                    windows_sys::Win32::System::Com::CoInitializeEx(
+                        std::ptr::null(),
+                        windows_sys::Win32::System::Com::COINIT_MULTITHREADED as u32,
+                    )
+                } >= 0;
                 for notification in rx {
                     sink(notification);
+                }
+                #[cfg(target_os = "windows")]
+                if com_initialized {
+                    unsafe {
+                        windows_sys::Win32::System::Com::CoUninitialize();
+                    }
                 }
             });
         match thread {
@@ -251,19 +265,29 @@ fn enqueue(notification: DesktopNotification) {
 }
 
 fn show(notification: DesktopNotification) {
-    let mut desktop = build(
-        &notification.summary,
-        &notification.body,
-        notification.icon.as_deref(),
-    );
-    if let Some(sound) = notification.sound {
-        apply_sound_preference(&mut desktop, sound);
+    #[cfg(target_os = "linux")]
+    {
+        let mut desktop = build(
+            &notification.summary,
+            &notification.body,
+            notification.icon.as_deref(),
+        );
+        if let Some(sound) = notification.sound {
+            apply_sound_preference(&mut desktop, sound);
+        }
+        if let Err(error) = desktop.show() {
+            warn!(%error, "could not show a desktop notification");
+        }
     }
-    if let Err(error) = desktop.show() {
-        warn!(%error, "could not show a desktop notification");
+    #[cfg(target_os = "windows")]
+    {
+        if let Err(error) = show_windows(&notification) {
+            warn!(%error, "could not show a Windows notification");
+        }
     }
 }
 
+#[cfg(target_os = "linux")]
 fn build(summary: &str, body: &str, icon: Option<&Path>) -> notify_rust::Notification {
     let mut notification = notify_rust::Notification::new();
     notification
@@ -277,12 +301,72 @@ fn build(summary: &str, body: &str, icon: Option<&Path>) -> notify_rust::Notific
     notification
 }
 
+#[cfg(target_os = "linux")]
 fn apply_sound_preference(notification: &mut notify_rust::Notification, sound: bool) {
     if sound {
         notification.sound_name(SYSTEM_SOUND);
     } else {
         notification.hint(Hint::SuppressSound(true));
     }
+}
+
+#[cfg(target_os = "windows")]
+const WINDOWS_AUMID: &str = "OxideZap.Desktop";
+
+#[cfg(target_os = "windows")]
+fn register_aumid() {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let path = format!("Software\\Classes\\AppUserModelId\\{WINDOWS_AUMID}");
+    if let Ok((key, _)) = hkcu.create_subkey(&path) {
+        let _ = key.set_value("DisplayName", &"OxideZap");
+        if let Ok(executable) = std::env::current_exe() {
+            let _ = key.set_value("IconUri", &executable.to_string_lossy().to_string());
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn xml_escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+#[cfg(target_os = "windows")]
+fn show_windows(notification: &DesktopNotification) -> windows::core::Result<()> {
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+    use windows::core::HSTRING;
+
+    register_aumid();
+    let silent = match notification.sound {
+        Some(false) => "true",
+        _ => "false",
+    };
+    let xml = format!(
+        "<toast duration=\"short\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual><audio silent=\"{silent}\"/></toast>",
+        xml_escape(&notification.summary),
+        xml_escape(&notification.body)
+    );
+    let document = XmlDocument::new()?;
+    document.LoadXml(&HSTRING::from(xml))?;
+    let toast = ToastNotification::CreateToastNotification(&document)?;
+    let notifier =
+        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(WINDOWS_AUMID))?;
+    notifier.Show(&toast)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -318,6 +402,7 @@ mod tests {
         assert!(!notifications_allowed(&settings, now));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn plain_notifications_keep_their_default_sound_behavior() {
         let notification = build("Download complete", "file", None);
@@ -327,6 +412,7 @@ mod tests {
         )));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn sound_preference_maps_to_notification_hints() {
         let mut audible = notify_rust::Notification::new();

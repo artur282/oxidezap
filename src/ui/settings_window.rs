@@ -35,6 +35,7 @@ use crate::ui::components::{
 use crate::ui::text_input::TextField;
 use crate::updates::{InstallFailure, InstallState, UpdateState, UpdateSupport};
 
+#[cfg(target_os = "linux")]
 use gtk::prelude::{FileChooserExt, NativeDialogExt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5163,6 +5164,7 @@ fn read_custom_css_file(path: &Path) -> Result<String, String> {
 /// Schedules a native GTK file chooser on the GTK/WebKit thread. This function
 /// is called from the GPUI thread and never blocks it: the dialog runs on the
 /// GTK main context, and the caller polls `result` from a GPUI task.
+#[cfg(target_os = "linux")]
 fn request_file_chooser(
     mode: FileChooserMode,
     suggested_name: String,
@@ -5235,6 +5237,133 @@ fn request_file_chooser(
         dialog.destroy();
         let _ = result.send(chosen);
     });
+}
+
+#[cfg(target_os = "windows")]
+fn request_file_chooser(
+    mode: FileChooserMode,
+    suggested_name: String,
+    result: Sender<Option<PathBuf>>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("oxidezap-dialog".to_string())
+        .spawn(move || {
+            let _ = result.send(windows_file_chooser(mode, &suggested_name));
+        });
+}
+
+#[cfg(target_os = "windows")]
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(target_os = "windows")]
+fn windows_file_chooser(mode: FileChooserMode, suggested_name: &str) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+        OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        BIF_EDITBOX, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW,
+        SHGetPathFromIDListW,
+    };
+
+    // SAFETY: initializing COM for this dialog thread is best effort.
+    let com_initialized =
+        unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) >= 0 };
+    let save = matches!(mode, FileChooserMode::Save | FileChooserMode::Diagnostics);
+    let title_text = match mode {
+        FileChooserMode::Diagnostics => "Save OxideZap diagnostics".to_string(),
+        FileChooserMode::Save => t!("Export OxideZap settings").to_string(),
+        FileChooserMode::Folder => t!("Choose the OxideZap download folder").to_string(),
+        FileChooserMode::Css => t!("Load experimental WhatsApp CSS").to_string(),
+        FileChooserMode::Open => t!("Import OxideZap settings").to_string(),
+    };
+    let title = wide(&title_text);
+
+    let chosen = if mode == FileChooserMode::Folder {
+        let mut display = vec![0u16; 260];
+        let mut browse: BROWSEINFOW = unsafe { std::mem::zeroed() };
+        browse.pszDisplayName = display.as_mut_ptr();
+        browse.lpszTitle = title.as_ptr();
+        browse.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX;
+        // SAFETY: browse points to a valid initialized BROWSEINFOW.
+        let pidl = unsafe { SHBrowseForFolderW(&browse) };
+        if pidl.is_null() {
+            None
+        } else {
+            let mut path = vec![0u16; 260];
+            // SAFETY: pidl is a valid ITEMIDLIST from SHBrowseForFolderW.
+            let ok = unsafe { SHGetPathFromIDListW(pidl, path.as_mut_ptr()) };
+            // SAFETY: the dialog allocates pidl with the COM allocator.
+            unsafe {
+                CoTaskMemFree(pidl as *const std::ffi::c_void);
+            }
+            if ok == 0 {
+                None
+            } else {
+                let len = path.iter().position(|ch| *ch == 0).unwrap_or(0);
+                (len > 0).then(|| PathBuf::from(OsString::from_wide(&path[..len])))
+            }
+        }
+    } else {
+        let filter_text = match mode {
+            FileChooserMode::Css => "CSS files (*.css)\0*.css\0All files (*.*)\0*.*\0\0",
+            FileChooserMode::Diagnostics => "Text files (*.txt)\0*.txt\0All files (*.*)\0*.*\0\0",
+            _ => "OxideZap settings (*.json)\0*.json\0All files (*.*)\0*.*\0\0",
+        };
+        let filter: Vec<u16> = filter_text.encode_utf16().collect();
+        let mut buffer = vec![0u16; 4096];
+        if save {
+            for (index, unit) in suggested_name.encode_utf16().enumerate() {
+                if index + 1 >= buffer.len() {
+                    break;
+                }
+                buffer[index] = unit;
+            }
+        }
+        let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+        dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        dialog.lpstrFilter = filter.as_ptr();
+        dialog.nFilterIndex = 1;
+        dialog.lpstrFile = buffer.as_mut_ptr();
+        dialog.nMaxFile = buffer.len() as u32;
+        dialog.lpstrTitle = title.as_ptr();
+        dialog.Flags = OFN_EXPLORER
+            | OFN_NOCHANGEDIR
+            | OFN_PATHMUSTEXIST
+            | if save {
+                OFN_OVERWRITEPROMPT
+            } else {
+                OFN_FILEMUSTEXIST
+            };
+        // SAFETY: dialog references live filter/title/buffer allocations.
+        let ok = unsafe {
+            if save {
+                GetSaveFileNameW(&mut dialog)
+            } else {
+                GetOpenFileNameW(&mut dialog)
+            }
+        };
+        if ok == 0 {
+            None
+        } else {
+            let len = buffer.iter().position(|ch| *ch == 0).unwrap_or(0);
+            (len > 0).then(|| PathBuf::from(OsString::from_wide(&buffer[..len])))
+        }
+    };
+    if com_initialized {
+        // SAFETY: balances a successful CoInitializeEx on this thread.
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    chosen
 }
 
 /// Waits for the native chooser without blocking the GPUI thread.

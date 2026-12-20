@@ -1,4 +1,5 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -38,6 +39,7 @@ pub fn private_user_temp_dir(name: &str) -> Result<PathBuf> {
 }
 
 /// Testable variant of [`private_user_temp_dir`] rooted at `parent`.
+#[cfg(unix)]
 pub fn private_user_temp_dir_in(parent: &Path, name: &str) -> Result<PathBuf> {
     let uid = unsafe { libc::getuid() };
     let path = parent.join(format!("{name}-{uid}"));
@@ -56,6 +58,27 @@ pub fn private_user_temp_dir_in(parent: &Path, name: &str) -> Result<PathBuf> {
     if metadata.permissions().mode() & 0o777 != PRIVATE_DIR_MODE {
         fs::set_permissions(&path, fs::Permissions::from_mode(PRIVATE_DIR_MODE))
             .with_context(|| format!("could not restrict {}", path.display()))?;
+    }
+    Ok(path)
+}
+
+/// Windows temp directories are already private to the current user profile.
+/// The path is still a per-process real directory and symlinks are rejected,
+/// but POSIX modes and owners do not apply.
+#[cfg(not(unix))]
+pub fn private_user_temp_dir_in(parent: &Path, name: &str) -> Result<PathBuf> {
+    let path = parent.join(format!("{name}-{}", std::process::id()));
+    match fs::DirBuilder::new().create(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not create {}", path.display()));
+        }
+    }
+    let metadata = fs::symlink_metadata(&path)
+        .with_context(|| format!("could not inspect {}", path.display()))?;
+    if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
+        anyhow::bail!("refusing unsafe private temp directory {}", path.display());
     }
     Ok(path)
 }
@@ -231,6 +254,7 @@ impl Paths {
             .as_ref()
             .map(|dirs| dirs.home_dir().to_path_buf())
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
             .context("could not determine the home directory")?;
 
         let downloads_dir = user_dirs
@@ -238,30 +262,38 @@ impl Paths {
             .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
             .unwrap_or_else(|| home.join("Downloads"));
 
-        let uid = unsafe { libc::getuid() };
-        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|dir| {
-                fs::symlink_metadata(dir).is_ok_and(|metadata| {
-                    metadata.file_type().is_dir()
-                        && metadata.uid() == uid
-                        && metadata.permissions().mode() & 0o077 == 0
-                })
-            });
-        let (socket_file, lock_file) = match runtime_dir {
-            Some(runtime_dir) => (
-                runtime_dir.join(format!("{APP_ID}-{uid}.sock")),
-                runtime_dir.join(format!("{APP_ID}-{uid}.lock")),
-            ),
-            None => {
-                let runtime_dir = private_user_temp_dir(APP_ID)
-                    .context("could not prepare a private runtime directory")?;
-                (
-                    runtime_dir.join("instance.sock"),
-                    runtime_dir.join("instance.lock"),
-                )
+        #[cfg(unix)]
+        let (socket_file, lock_file) = {
+            let uid = unsafe { libc::getuid() };
+            let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+                .map(PathBuf::from)
+                .filter(|dir| {
+                    fs::symlink_metadata(dir).is_ok_and(|metadata| {
+                        metadata.file_type().is_dir()
+                            && metadata.uid() == uid
+                            && metadata.permissions().mode() & 0o077 == 0
+                    })
+                });
+            match runtime_dir {
+                Some(runtime_dir) => (
+                    runtime_dir.join(format!("{APP_ID}-{uid}.sock")),
+                    runtime_dir.join(format!("{APP_ID}-{uid}.lock")),
+                ),
+                None => {
+                    let runtime_dir = private_user_temp_dir(APP_ID)
+                        .context("could not prepare a private runtime directory")?;
+                    (
+                        runtime_dir.join("instance.sock"),
+                        runtime_dir.join("instance.lock"),
+                    )
+                }
             }
         };
+        #[cfg(not(unix))]
+        let (socket_file, lock_file) = (
+            project.data_dir().join("instance.sock"),
+            project.data_dir().join("instance.lock"),
+        );
 
         let config_dir = project.config_dir().to_path_buf();
         let data_dir = project.data_dir().to_path_buf();

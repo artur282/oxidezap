@@ -1,15 +1,26 @@
+#[cfg(target_os = "linux")]
 use std::io::{ErrorKind, Read, Write};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
+#[cfg(target_os = "linux")]
 use tracing::{debug, info, warn};
+#[cfg(target_os = "windows")]
+use tracing::{debug, info, warn};
+#[cfg(target_os = "linux")]
 use x11rb::connection::Connection;
+#[cfg(target_os = "linux")]
 use x11rb::protocol::Event;
+#[cfg(target_os = "linux")]
 use x11rb::protocol::xproto::{ConnectionExt as _, GrabMode, Keycode, ModMask, Window};
 
 use crate::shortcut::Shortcut;
+#[cfg(target_os = "windows")]
+use crate::shortcut::{NamedKey, ShortcutKey};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyAction {
@@ -62,6 +73,7 @@ enum Command {
     Stop,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 struct Grab {
     keycode: Keycode,
@@ -69,6 +81,7 @@ struct Grab {
     action: HotkeyAction,
 }
 
+#[cfg(target_os = "linux")]
 impl Grab {
     fn variants(self) -> [u16; 4] {
         let lock = u16::from(ModMask::LOCK);
@@ -82,12 +95,14 @@ impl Grab {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub struct HotkeyHandle {
     tx: Sender<Command>,
     wake: UnixStream,
     _thread: JoinHandle<()>,
 }
 
+#[cfg(target_os = "linux")]
 impl HotkeyHandle {
     fn wake_thread(&self) {
         if let Ok(mut wake) = self.wake.try_clone() {
@@ -106,6 +121,7 @@ impl HotkeyHandle {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub fn start(shortcut: Shortcut, actions: Sender<HotkeyAction>) -> HotkeyHandle {
     let (tx, rx) = unbounded();
     let (wake_reader, wake_writer) = UnixStream::pair().expect("could not create a wake pipe");
@@ -123,6 +139,234 @@ pub fn start(shortcut: Shortcut, actions: Sender<HotkeyAction>) -> HotkeyHandle 
     handle
 }
 
+#[cfg(target_os = "windows")]
+pub struct HotkeyHandle {
+    tx: Sender<Command>,
+    thread_id: u32,
+    _thread: JoinHandle<()>,
+}
+
+#[cfg(target_os = "windows")]
+impl HotkeyHandle {
+    fn wake_thread(&self) {
+        // SAFETY: posting a private wake message to the hotkey thread's queue.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                self.thread_id,
+                WINDOWS_HOTKEY_WAKE,
+                0,
+                0,
+            );
+        }
+    }
+
+    pub fn set(&self, bindings: HotkeyBindings) {
+        let _ = self.tx.send(Command::Set(bindings));
+        self.wake_thread();
+    }
+
+    pub fn stop(&self) {
+        let _ = self.tx.send(Command::Stop);
+        self.wake_thread();
+    }
+}
+
+#[cfg(target_os = "windows")]
+const WINDOWS_HOTKEY_WAKE: u32 = 0x8000;
+
+#[cfg(target_os = "windows")]
+pub fn start(shortcut: Shortcut, actions: Sender<HotkeyAction>) -> HotkeyHandle {
+    use crossbeam_channel::bounded;
+    use std::time::Duration;
+
+    let (tx, rx) = unbounded();
+    let (thread_id_tx, thread_id_rx) = bounded::<u32>(1);
+    let thread = thread::Builder::new()
+        .name("oxidezap-hotkey".into())
+        .spawn(move || run_windows(rx, actions, thread_id_tx))
+        .expect("could not start the global shortcut thread");
+    let thread_id = thread_id_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or(0);
+    let handle = HotkeyHandle {
+        tx,
+        thread_id,
+        _thread: thread,
+    };
+    handle.set(HotkeyBindings::new(shortcut, None, None));
+    handle
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows(rx: Receiver<Command>, actions: Sender<HotkeyAction>, thread_id_tx: Sender<u32>) {
+    use crossbeam_channel::TryRecvError;
+    use std::collections::HashMap;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MsgWaitForMultipleObjects, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
+        QS_ALLINPUT, TranslateMessage, WM_HOTKEY,
+    };
+
+    let mut msg: windows_sys::Win32::UI::WindowsAndMessaging::MSG = unsafe { std::mem::zeroed() };
+    // Force creation of this thread's message queue before publishing its id.
+    // SAFETY: valid out pointer and PM_NOREMOVE peeks without dispatching.
+    unsafe {
+        PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+    }
+    // SAFETY: GetCurrentThreadId has no preconditions.
+    let thread_id = unsafe { GetCurrentThreadId() };
+    let _ = thread_id_tx.send(thread_id);
+
+    let mut registered: HashMap<i32, HotkeyAction> = HashMap::new();
+    loop {
+        match rx.try_recv() {
+            Ok(command) => match command {
+                Command::Set(bindings) => {
+                    for id in registered.keys() {
+                        // SAFETY: unregistering ids previously registered on this thread.
+                        unsafe {
+                            let _ = UnregisterHotKey(std::ptr::null_mut(), *id);
+                        }
+                    }
+                    registered.clear();
+                    let mut next_id: i32 = 1;
+                    for (shortcut, action) in bindings.entries() {
+                        let Some((modifiers, vk)) = windows_hotkey(shortcut) else {
+                            continue;
+                        };
+                        let id = next_id;
+                        // SAFETY: registering a hotkey on this thread's message queue.
+                        let ok = unsafe { RegisterHotKey(std::ptr::null_mut(), id, modifiers, vk) };
+                        if ok == 0 {
+                            warn!(
+                                shortcut = %shortcut,
+                                "could not register the global shortcut; another application may own it"
+                            );
+                            continue;
+                        }
+                        registered.insert(id, action);
+                        next_id += 1;
+                        info!(shortcut = %shortcut, "global shortcut registered");
+                    }
+                }
+                Command::Stop => {
+                    for id in registered.keys() {
+                        // SAFETY: unregistering ids previously registered on this thread.
+                        unsafe {
+                            let _ = UnregisterHotKey(std::ptr::null_mut(), *id);
+                        }
+                    }
+                    return;
+                }
+            },
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                for id in registered.keys() {
+                    // SAFETY: unregistering ids previously registered on this thread.
+                    unsafe {
+                        let _ = UnregisterHotKey(std::ptr::null_mut(), *id);
+                    }
+                }
+                return;
+            }
+        }
+
+        // SAFETY: pumping this thread's message queue; WM_HOTKEY carries the
+        // registered id in wParam.
+        unsafe {
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if msg.message == WM_HOTKEY {
+                    let id = msg.wParam as i32;
+                    if let Some(action) = registered.get(&id) {
+                        debug!(id, ?action, "global shortcut pressed");
+                        let _ = actions.try_send(*action);
+                    }
+                } else {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 1000, QS_ALLINPUT);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+const WINDOWS_MOD_ALT: u32 = 0x0001;
+#[cfg(target_os = "windows")]
+const WINDOWS_MOD_CONTROL: u32 = 0x0002;
+#[cfg(target_os = "windows")]
+const WINDOWS_MOD_SHIFT: u32 = 0x0004;
+#[cfg(target_os = "windows")]
+const WINDOWS_MOD_WIN: u32 = 0x0008;
+#[cfg(target_os = "windows")]
+const WINDOWS_MOD_NOREPEAT: u32 = 0x4000;
+
+#[cfg(target_os = "windows")]
+fn windows_virtual_key(key: ShortcutKey) -> Option<u32> {
+    match key {
+        ShortcutKey::Char(ch) if ch.is_ascii_alphabetic() => {
+            Some(u32::from(ch.to_ascii_uppercase() as u8))
+        }
+        ShortcutKey::Char(ch) if ch.is_ascii_digit() => Some(u32::from(ch as u8)),
+        ShortcutKey::Char(ch) => match ch {
+            '-' => Some(0xBD),
+            '=' => Some(0xBB),
+            '[' => Some(0xDB),
+            ']' => Some(0xDD),
+            ';' => Some(0xBA),
+            '\'' => Some(0xDE),
+            ',' => Some(0xBC),
+            '.' => Some(0xBE),
+            '/' => Some(0xBF),
+            '\\' => Some(0xDC),
+            '`' => Some(0xC0),
+            _ => None,
+        },
+        ShortcutKey::Function(number) if (1..=24).contains(&number) => {
+            Some(0x70 + u32::from(number) - 1)
+        }
+        ShortcutKey::Function(_) => None,
+        ShortcutKey::Named(key) => Some(match key {
+            NamedKey::Space => 0x20,
+            NamedKey::Enter => 0x0D,
+            NamedKey::Escape => 0x1B,
+            NamedKey::Tab => 0x09,
+            NamedKey::Backspace => 0x08,
+            NamedKey::Delete => 0x2E,
+            NamedKey::Insert => 0x2D,
+            NamedKey::Home => 0x24,
+            NamedKey::End => 0x23,
+            NamedKey::PageUp => 0x21,
+            NamedKey::PageDown => 0x22,
+            NamedKey::Left => 0x25,
+            NamedKey::Up => 0x26,
+            NamedKey::Right => 0x27,
+            NamedKey::Down => 0x28,
+        }),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_hotkey(shortcut: Shortcut) -> Option<(u32, u32)> {
+    let mut modifiers = WINDOWS_MOD_NOREPEAT;
+    if shortcut.ctrl {
+        modifiers |= WINDOWS_MOD_CONTROL;
+    }
+    if shortcut.alt {
+        modifiers |= WINDOWS_MOD_ALT;
+    }
+    if shortcut.shift {
+        modifiers |= WINDOWS_MOD_SHIFT;
+    }
+    if shortcut.super_key {
+        modifiers |= WINDOWS_MOD_WIN;
+    }
+    Some((modifiers, windows_virtual_key(shortcut.key)?))
+}
+
+#[cfg(target_os = "linux")]
 fn run(rx: Receiver<Command>, actions: Sender<HotkeyAction>, mut wake: UnixStream) {
     let (conn, screen_num) = match x11rb::connect(None) {
         Ok(connection) => connection,
@@ -219,6 +463,7 @@ fn run(rx: Receiver<Command>, actions: Sender<HotkeyAction>, mut wake: UnixStrea
 /// Selects the action for a KeyPress. Only the four shortcuts modifiers are
 /// compared, so CapsLock and NumLock variants do not change the action, and an
 /// extra modifier never falls back to a less specific binding.
+#[cfg(target_os = "linux")]
 fn action_for_event(grabs: &[Grab], keycode: Keycode, state: u16) -> Option<HotkeyAction> {
     let relevant = state
         & (u16::from(ModMask::CONTROL)
@@ -231,6 +476,7 @@ fn action_for_event(grabs: &[Grab], keycode: Keycode, state: u16) -> Option<Hotk
         .map(|grab| grab.action)
 }
 
+#[cfg(target_os = "linux")]
 fn register_all(
     conn: &x11rb::rust_connection::RustConnection,
     root: Window,
@@ -246,12 +492,14 @@ fn register_all(
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 fn ungrab_all(conn: &x11rb::rust_connection::RustConnection, root: Window, grabs: &[Grab]) {
     for grab in grabs {
         ungrab(conn, root, *grab);
     }
 }
 
+#[cfg(target_os = "linux")]
 fn register(
     conn: &x11rb::rust_connection::RustConnection,
     root: Window,
@@ -323,6 +571,7 @@ fn register(
     Some(grab)
 }
 
+#[cfg(target_os = "linux")]
 fn ungrab(conn: &x11rb::rust_connection::RustConnection, root: Window, grab: Grab) {
     for variant in grab.variants() {
         let _ = conn.ungrab_key(grab.keycode, root, ModMask::from(variant));
@@ -330,6 +579,7 @@ fn ungrab(conn: &x11rb::rust_connection::RustConnection, root: Window, grab: Gra
     let _ = conn.flush();
 }
 
+#[cfg(target_os = "linux")]
 fn modifier_mask(shortcut: Shortcut) -> u16 {
     let mut mask = 0u16;
     if shortcut.ctrl {
@@ -347,7 +597,7 @@ fn modifier_mask(shortcut: Shortcut) -> u16 {
     mask
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

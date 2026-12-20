@@ -403,7 +403,24 @@ pub fn power_state(supplies: &[PowerSupply]) -> PowerState {
 /// tolerant: an unreadable node is skipped and the final state falls back to
 /// `Unknown`, which resolves to normal performance.
 pub fn detect_power_state() -> PowerState {
-    detect_power_state_in(Path::new(POWER_SUPPLY_ROOT))
+    #[cfg(target_os = "linux")]
+    {
+        detect_power_state_in(Path::new(POWER_SUPPLY_ROOT))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+        let mut status = SYSTEM_POWER_STATUS::default();
+        // SAFETY: valid output pointer; GetSystemPowerStatus only fills it.
+        if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
+            return PowerState::Unknown;
+        }
+        match status.ACLineStatus {
+            0 => PowerState::OnBattery,
+            1 => PowerState::OnAc,
+            _ => PowerState::Unknown,
+        }
+    }
 }
 
 /// Same as [`detect_power_state`] with an explicit root, so tests never depend
