@@ -89,8 +89,8 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Build Windows binary
-        run: cargo build --locked
+      - name: Build Windows release binary
+        run: cargo build --release --locked
 
       - name: Install Inno Setup
         shell: pwsh
