@@ -5,26 +5,26 @@
 <h1 align="center">OxideZap</h1>
 
 <p align="center">
-  <strong>A lightweight, native WhatsApp Web desktop client for Linux, built with Rust and GPUI.</strong>
+  <strong>A lightweight, native WhatsApp Web desktop client for Linux and Windows, built with Rust and GPUI.</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/artur282/oxidezap/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/artur282/oxidezap/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://github.com/artur282/oxidezap/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/artur282/oxidezap?label=release"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/artur282/oxidezap"></a>
-  <img alt="Platform: Linux" src="https://img.shields.io/badge/platform-Linux-informational">
+  <img alt="Platform: Linux and Windows" src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-informational">
   <img alt="Built with Rust and GPUI" src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-orange">
 </p>
 
-> **Unofficial, independent project.** OxideZap is not affiliated with, endorsed by, or sponsored by WhatsApp or Meta. It loads the official [`web.whatsapp.com`](https://web.whatsapp.com) interface in the system WebKitGTK engine and wraps it in a native Rust shell.
+> **Unofficial, independent project.** OxideZap is not affiliated with, endorsed by, or sponsored by WhatsApp or Meta. It loads the official [`web.whatsapp.com`](https://web.whatsapp.com) interface in WebKitGTK on Linux and WebView2 on Windows, and wraps it in a native Rust shell.
 
 ## What is OxideZap?
 
-OxideZap is an open-source **WhatsApp Web desktop client for Linux**. It gives WhatsApp Web the desktop conveniences a browser tab cannot offer: a system tray, native notifications, multiple isolated accounts, an application lock, a global show/hide shortcut, and a native settings window.
+OxideZap is an open-source **WhatsApp Web desktop client for Linux and Windows**. It gives WhatsApp Web the desktop conveniences a browser tab cannot offer: a system tray, native notifications, multiple isolated accounts, an application lock, a global show/hide shortcut, and a native settings window.
 
-The native shell is written in **Rust** and rendered with **[GPUI](https://gpui.rs)**, the GPU-accelerated UI framework behind [Zed](https://zed.dev). The WhatsApp Web page itself runs in **WebKitGTK**, the web engine already shipped by most Linux distributions. There is no Electron, no bundled Chromium, and no Node.js runtime. OxideZap can also create and send sound stickers from a video, GIF or image directly in WhatsApp Web.
+The native shell is written in **Rust** and rendered with **[GPUI](https://gpui.rs)**, the GPU-accelerated UI framework behind [Zed](https://zed.dev). The WhatsApp Web page itself runs in **WebKitGTK**, the web engine already shipped by most Linux distributions, or in **WebView2** on Windows. There is no Electron, no bundled Chromium, and no Node.js runtime. OxideZap can also create and send sound stickers from a video, GIF or image directly in WhatsApp Web.
 
-OxideZap 1.1.0 implements the features described below. Linux with X11 or XWayland is the supported platform; the native shell exposes AT-SPI accessibility semantics and stores manual proxy passwords in the desktop Secret Service keyring. See [Limitations](#limitations) for native Wayland and packaging constraints.
+OxideZap 1.1.0 implements the features described below. Linux with X11 or XWayland and Windows 10/11 are supported. On Linux the native shell exposes AT-SPI accessibility semantics and stores manual proxy passwords in the desktop Secret Service keyring; on Windows it uses WebView2, the Win32 tray and global shortcuts, and Windows Credential Manager. Automatic in-place updates are Linux-only; Windows releases are installed with the setup or portable package. See [Limitations](#limitations) for native Wayland, Windows, and packaging constraints.
 
 ## Why GPUI?
 
@@ -96,13 +96,13 @@ WhatsApp Web deliberately blocks view-once media on desktop and shows a message 
 
 | Component | Requirement |
 | --- | --- |
-| OS | Linux with X11 or XWayland |
-| WebKitGTK | `webkit2gtk-4.1` **>= 2.46.1** (older versions warn at startup and can hang WhatsApp's QR login) |
-| GTK | GTK 3 |
-| GPU | Vulkan-capable GPU and driver (GPUI uses Vulkan through Blade) |
+| OS | Linux with X11 or XWayland, or Windows 10/11 |
+| Web engine | Linux: `webkit2gtk-4.1` **>= 2.46.1** (older versions warn at startup and can hang WhatsApp's QR login). Windows: Microsoft Edge WebView2 Runtime (preinstalled on Windows 11) |
+| GTK | GTK 3 (Linux only) |
+| GPU | Linux: Vulkan-capable GPU and driver (GPUI uses Vulkan through Blade). Windows: Direct3D 11 |
 | Rust | Stable, 1.88 or newer |
 
-The tray requires a StatusNotifier host. Native notifications require a notification daemon. Voice and video calls, as well as voice-note recording, depend on WebKitGTK's WebRTC and portal support; see [Voice and video calls](#voice-and-video-calls) below for the automatic launcher and its requirements.
+On Linux, the tray requires a StatusNotifier host and native notifications require a notification daemon. Voice and video calls, as well as voice-note recording, depend on WebKitGTK's WebRTC and portal support; see [Voice and video calls](#voice-and-video-calls) below for the automatic launcher and its requirements. On Windows, WebView2 provides the web engine and WebRTC, and the native shell uses the Win32 notification area, global hotkeys, autostart, and taskbar badge.
 
 Spell checking additionally requires hunspell dictionaries for the languages you select, for example `hunspell-es` and `hunspell-en-us` on Debian-based distributions. WebKitGTK silently skips a language with no installed dictionary.
 
@@ -154,6 +154,17 @@ For a faster development loop:
 cargo run
 ```
 
+On Windows 10/11 (PowerShell with the Rust MSVC toolchain, 1.88 or newer):
+
+```powershell
+git clone https://github.com/artur282/oxidezap.git
+cd oxidezap
+cargo build --release
+.\target\release\oxidezap.exe
+```
+
+No GTK or WebKitGTK packages are required. WebView2 is provided by Windows 11 or the Evergreen Runtime; `build.rs` embeds the application icon and version metadata when the Windows SDK resource compiler is available.
+
 ## Install
 
 The installer is user-local and does not require root. Release tags also publish [Flatpak](#flatpak) and [AppImage](#appimage) bundles; `install.sh` remains the recommended path for development and for a native, un-sandboxed install.
@@ -183,6 +194,21 @@ To remove the installed files without deleting your accounts or settings:
 ```bash
 ./install.sh --uninstall
 ```
+
+### Windows
+
+Windows release artifacts are a setup executable (`oxidezap-<version>-windows-x64-setup.exe`) and a portable zip (`oxidezap-<version>-windows-x64.zip`). The setup installs per-user by default (all-users installs ask for elevation), creates Start Menu entries, an optional desktop shortcut and an uninstaller, and installs the WebView2 Evergreen Runtime only when it is missing.
+
+To build them from a checkout on Windows:
+
+```powershell
+# Inno Setup: builds target\release first unless -SkipBuild is passed.
+powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
+# Portable zip (exe + README + LICENSE) under dist\.
+powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
+```
+
+`build-installer.ps1` needs Inno Setup 6 and downloads the Microsoft WebView2 bootstrapper into `packaging\windows\` when it is not already present. Pass `-CertificateThumbprint <sha1>` to sign the executable and installer with an installed Authenticode certificate.
 
 ### Manual install
 
@@ -644,7 +670,8 @@ Storage cleanup uses the same channel protocol. The GPUI side asks the GTK threa
 - **The AppImage is not self-contained.** It bundles OxideZap but requires the host's GTK 3 and WebKitGTK 4.1 >= 2.46.1; see [AppImage](#appimage).
 - **Flatpak sandboxing changes desktop integration.** Tray, notifications, autostart, and audio are subject to the limitations documented under [Flatpak](#flatpak).
 - **Screen-reader support uses Linux AT-SPI.** Native controls are exposed through GPUI Fast's AccessKit/AT-SPI bridge, which requires a running desktop accessibility bus; desktops without one expose no native semantic tree. The WhatsApp Web content keeps WebKit's own accessibility tree. Settings -> Accessibility adds high contrast, a 100/115/130% native text scale, and Reduce motion; the text scale covers Settings, the lock screen, and native text in account windows, while icons, spacing, text-field contents, the command palette, and other native windows keep fixed sizes.
-- **Linux only.** There are no macOS or Windows builds.
+- **Windows support is new and Linux remains the primary platform.** On Windows the webview is WebView2, the tray/global shortcuts/autostart/badge use Win32, and the installer and portable zip are built with the scripts above. Automatic in-place updates are disabled on Windows because the release workflow only publishes Linux artifacts; Linux-only integrations (X11/Wayland, AT-SPI accessibility, D-Bus screen-lock/suspend signals, StatusNotifier, and XDND drag-and-drop) do not exist on Windows. Some Linux packaging and CI checks still target Linux runners only.
+- **No macOS builds.**
 
 ## Development
 
@@ -680,6 +707,8 @@ INSTALL_DEPS_FROM_FLATHUB=1 packaging/flatpak/build-flatpak.sh
 # AppImage: builds the release binary and downloads pinned appimagetool 1.9.1.
 packaging/appimage/build-appimage.sh
 ```
+
+On Windows, `powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1` and `powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1` write the setup executable and portable zip into `dist\`. The installer requires Inno Setup 6; the WebView2 bootstrapper is downloaded on demand if it is not vendored.
 
 The Flatpak manifest builds Cargo offline from the vendored crate sources in `packaging/flatpak/cargo-sources.json`, generated from `Cargo.lock` with [`flatpak-cargo-generator`](https://github.com/flatpak/flatpak-builder-tools/tree/master/cargo); the build sandbox needs no network access. Regenerate the JSON file after dependency changes. The AppImage script verifies the appimagetool SHA-256 before using it and sets `SOURCE_DATE_EPOCH` from the last commit when it is not already set.
 
