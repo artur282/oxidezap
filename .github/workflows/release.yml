@@ -149,14 +149,17 @@ jobs:
           name="oxidezap-${GITHUB_REF_NAME}-x86_64-windows"
           mkdir -p "dist/${name}"
           cp target/release/oxidezap.exe "dist/${name}/oxidezap.exe"
+          cp target/release/oxidezap.exe "dist/${name}.exe"
           cp README.md LICENSE "dist/${name}/"
           powershell -NoProfile -Command "Compress-Archive -Path 'dist/${name}' -DestinationPath 'dist/${name}.zip'"
 
-      - name: Upload Windows release archive
+      - name: Upload Windows release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-windows
-          path: dist/oxidezap-*.zip
+          path: |
+            dist/oxidezap-*.zip
+            dist/oxidezap-*.exe
           if-no-files-found: error
 
   flatpak:

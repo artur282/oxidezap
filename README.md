@@ -221,7 +221,7 @@ update-desktop-database ~/.local/share/applications
 
 ### Windows
 
-Each release publishes `oxidezap-vVERSION-x86_64-windows.zip`. Download the zip, extract it, and run `oxidezap.exe` (or keep the extracted folder anywhere you like). The app uses the system WebView2 Runtime and stores its data under `%APPDATA%\oxidezap\` and `%LOCALAPPDATA%\oxidezap\`. Launch at login writes a per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry. Automatic updates replace `oxidezap.exe` in place using the same signed checksum manifest as the Linux builds. Keep `ffmpeg.exe` on `PATH` if you want the host sound sticker converter; without it, the WebCodecs browser fallback is used.
+Each release publishes `oxidezap-vVERSION-x86_64-windows.zip` and a standalone `oxidezap-vVERSION-x86_64-windows.exe`. Download and run the standalone executable, or extract the zip and run `oxidezap.exe` (the zip also includes the README and license). The app uses the system WebView2 Runtime and stores its data under `%APPDATA%\oxidezap\` and `%LOCALAPPDATA%\oxidezap\`. Launch at login writes a per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry. Automatic updates replace `oxidezap.exe` in place using the same signed checksum manifest as the Linux builds. Keep `ffmpeg.exe` on `PATH` if you want the host sound sticker converter; without it, the WebCodecs browser fallback is used.
 
 ### Flatpak
 
