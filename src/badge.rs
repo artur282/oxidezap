@@ -8,7 +8,7 @@ use crossbeam_channel::{Sender, bounded};
 #[cfg(target_os = "linux")]
 use tracing::{debug, warn};
 #[cfg(target_os = "linux")]
-use zbus::zvariant::Value;
+use zbus::Variant;
 
 #[cfg(target_os = "linux")]
 pub const LAUNCHER_ENTRY_PATH: &str = "/com/canonical/Unity/LauncherEntry";
@@ -33,7 +33,7 @@ impl Badge {
         let thread = std::thread::Builder::new()
             .name("oxidezap-badge".into())
             .spawn(move || {
-                let connection = match zbus::blocking::Connection::session() {
+                let connection = match zbus::block_on(zbus::Connection::session()) {
                     Ok(connection) => connection,
                     Err(error) => {
                         warn!(%error, "launcher badge unavailable: no session bus");
@@ -42,17 +42,17 @@ impl Badge {
                 };
 
                 for count in rx {
-                    let mut properties: HashMap<&str, Value<'_>> = HashMap::new();
-                    properties.insert("count", Value::from(count));
-                    properties.insert("count-visible", Value::from(count > 0));
+                    let mut properties: HashMap<&str, Variant<'_>> = HashMap::new();
+                    properties.insert("count", Variant::from(count));
+                    properties.insert("count-visible", Variant::from(count > 0));
                     let body = (APP_URI, properties);
-                    if let Err(error) = connection.emit_signal(
+                    if let Err(error) = zbus::block_on(connection.emit_signal(
                         None::<&str>,
                         LAUNCHER_ENTRY_PATH,
                         LAUNCHER_ENTRY_INTERFACE,
                         "Update",
                         &body,
-                    ) {
+                    )) {
                         debug!(%error, "could not update the launcher badge");
                     }
                 }
