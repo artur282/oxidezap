@@ -1,5 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "linux")]
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::thread;
@@ -12,6 +14,8 @@ pub mod downloads;
 
 use anyhow::Result;
 use crossbeam_channel::{Receiver, Sender, unbounded};
+#[cfg(target_os = "linux")]
+use futures_util::StreamExt;
 use gpui::{
     App, Bounds, Context, Entity, Pixels, SharedString, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowHandle, WindowKind,
@@ -21,7 +25,7 @@ use tracing::{debug, error, info, warn};
 #[cfg(target_os = "linux")]
 use zbus::MatchRule;
 #[cfg(target_os = "linux")]
-use zbus::blocking::MessageIterator;
+use zbus::MessageStream;
 #[cfg(target_os = "linux")]
 use zbus::message::Type as MessageType;
 
@@ -354,45 +358,52 @@ fn spawn_lock_watcher(name: &str, tx: Sender<SystemLockEvent>, watch: fn(Sender<
 /// frozen, and the resume signal guarantees the lock is active after waking.
 #[cfg(target_os = "linux")]
 fn watch_logind(tx: Sender<SystemLockEvent>) {
-    let connection = match zbus::blocking::Connection::system() {
-        Ok(connection) => connection,
-        Err(error) => {
-            debug!(%error, "lock on suspend unavailable: no system bus");
-            return;
-        }
-    };
-    let rule = match MatchRule::builder()
-        .msg_type(MessageType::Signal)
-        .interface("org.freedesktop.login1.Manager")
-        .and_then(|rule| rule.member("PrepareForSleep"))
-        .map(|rule| rule.build())
-    {
-        Ok(rule) => rule,
-        Err(error) => {
-            warn!(%error, "could not build the logind signal match rule");
-            return;
-        }
-    };
-    let messages = match MessageIterator::for_match_rule(rule, &connection, Some(LOCK_EVENT_QUEUE))
-    {
-        Ok(messages) => messages,
-        Err(error) => {
-            debug!(%error, "could not watch logind PrepareForSleep");
-            return;
-        }
-    };
-    for message in messages {
-        let Ok(message) = message else {
-            continue;
+    zbus::block_on(async {
+        let connection = match zbus::Connection::system().await {
+            Ok(connection) => connection,
+            Err(error) => {
+                debug!(%error, "lock on suspend unavailable: no system bus");
+                return;
+            }
         };
-        let Ok((sleeping,)) = message.body().deserialize::<(bool,)>() else {
-            continue;
+        let rule = match MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .interface("org.freedesktop.login1.Manager")
+            .member("PrepareForSleep")
+            .build()
+        {
+            Ok(rule) => rule,
+            Err(error) => {
+                warn!(%error, "could not build the logind signal match rule");
+                return;
+            }
         };
-        if tx.send(logind_event(sleeping)).is_err() {
-            return;
+        let mut messages = match MessageStream::for_match_rule(
+            rule,
+            &connection,
+            Some(NonZeroUsize::new(LOCK_EVENT_QUEUE).expect("lock event queue size is non-zero")),
+        )
+        .await
+        {
+            Ok(messages) => messages,
+            Err(error) => {
+                debug!(%error, "could not watch logind PrepareForSleep");
+                return;
+            }
+        };
+        while let Some(message) = messages.next().await {
+            let Ok(message) = message else {
+                continue;
+            };
+            let Ok((sleeping,)) = message.body().deserialize::<(bool,)>() else {
+                continue;
+            };
+            if tx.send(logind_event(sleeping)).is_err() {
+                return;
+            }
         }
-    }
-    debug!("the logind signal watcher stopped");
+        debug!("the logind signal watcher stopped");
+    });
 }
 
 /// Watches `ActiveChanged` signals from any desktop ScreenSaver interface.
@@ -400,51 +411,58 @@ fn watch_logind(tx: Sender<SystemLockEvent>) {
 /// interface name is matched by suffix instead of assuming one desktop.
 #[cfg(target_os = "linux")]
 fn watch_screen_saver(tx: Sender<SystemLockEvent>) {
-    let connection = match zbus::blocking::Connection::session() {
-        Ok(connection) => connection,
-        Err(error) => {
-            debug!(%error, "lock on screen lock unavailable: no session bus");
-            return;
-        }
-    };
-    let rule = match MatchRule::builder()
-        .msg_type(MessageType::Signal)
-        .member("ActiveChanged")
-        .map(|rule| rule.build())
-    {
-        Ok(rule) => rule,
-        Err(error) => {
-            warn!(%error, "could not build the ScreenSaver signal match rule");
-            return;
-        }
-    };
-    let messages = match MessageIterator::for_match_rule(rule, &connection, Some(LOCK_EVENT_QUEUE))
-    {
-        Ok(messages) => messages,
-        Err(error) => {
-            debug!(%error, "could not watch the desktop ScreenSaver");
-            return;
-        }
-    };
-    for message in messages {
-        let Ok(message) = message else {
-            continue;
+    zbus::block_on(async {
+        let connection = match zbus::Connection::session().await {
+            Ok(connection) => connection,
+            Err(error) => {
+                debug!(%error, "lock on screen lock unavailable: no session bus");
+                return;
+            }
         };
-        let header = message.header();
-        let Some(interface) = header.interface() else {
-            continue;
+        let rule = match MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .member("ActiveChanged")
+            .build()
+        {
+            Ok(rule) => rule,
+            Err(error) => {
+                warn!(%error, "could not build the ScreenSaver signal match rule");
+                return;
+            }
         };
-        if !is_screen_saver_interface(interface.as_str()) {
-            continue;
-        }
-        let Ok((active,)) = message.body().deserialize::<(bool,)>() else {
-            continue;
+        let mut messages = match MessageStream::for_match_rule(
+            rule,
+            &connection,
+            Some(NonZeroUsize::new(LOCK_EVENT_QUEUE).expect("lock event queue size is non-zero")),
+        )
+        .await
+        {
+            Ok(messages) => messages,
+            Err(error) => {
+                debug!(%error, "could not watch the desktop ScreenSaver");
+                return;
+            }
         };
-        if active && tx.send(SystemLockEvent::ScreenLocked).is_err() {
-            return;
+        while let Some(message) = messages.next().await {
+            let Ok(message) = message else {
+                continue;
+            };
+            let header = message.header();
+            let Some(interface) = header.interface() else {
+                continue;
+            };
+            if !is_screen_saver_interface(interface.as_str()) {
+                continue;
+            }
+            let Ok((active,)) = message.body().deserialize::<(bool,)>() else {
+                continue;
+            };
+            if active && tx.send(SystemLockEvent::ScreenLocked).is_err() {
+                return;
+            }
         }
-    }
-    debug!("the ScreenSaver signal watcher stopped");
+        debug!("the ScreenSaver signal watcher stopped");
+    });
 }
 
 pub struct SmokeState {
