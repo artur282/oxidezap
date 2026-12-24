@@ -116,9 +116,10 @@ impl EditSettings {
         self
     }
 
-    /// Static images are silent unless the user supplies an audio file.
-    fn is_silent(&self, has_audio_file: bool, visual_is_image: bool) -> bool {
-        self.mute || (visual_is_image && !has_audio_file)
+    /// Static images and videos without an audio track are silent unless the
+    /// user supplies an audio file.
+    fn is_silent(&self, has_audio_file: bool, has_visual_audio: bool) -> bool {
+        self.mute || (!has_audio_file && !has_visual_audio)
     }
 }
 
@@ -377,12 +378,30 @@ fn is_image(mime: &str, ext: &str) -> bool {
 
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Asks ffmpeg whether `path` has an audio stream. The probe maps the first
+/// audio stream into a zero-length null output, so it never decodes media.
+fn has_audio_stream(path: &Path) -> bool {
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:a:0", "-t", "0", "-f", "null", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    crate::platform::no_console_window(&mut command);
+    command.status().is_ok_and(|status| status.success())
+}
+
 fn run_ffmpeg(args: &[String]) -> Result<()> {
-    let mut child = Command::new("ffmpeg")
+    let mut command = Command::new("ffmpeg");
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::platform::no_console_window(&mut command);
+    let mut child = command
         .spawn()
         .context("could not run ffmpeg (install it to create sound stickers)")?;
     let started = Instant::now();
@@ -531,16 +550,14 @@ fn visual_args(
 
 fn audio_args(
     visual_path: &Path,
-    visual_ext: &str,
-    visual_mime: &str,
+    embedded_audio: bool,
     audio_path: Option<&Path>,
     seconds: f64,
     edit: &EditSettings,
     output: &Path,
 ) -> Vec<String> {
     let mut args = ffmpeg_base();
-    let visual_is_image = is_image(visual_mime, visual_ext);
-    let silent = edit.is_silent(audio_path.is_some(), visual_is_image);
+    let silent = edit.is_silent(audio_path.is_some(), embedded_audio);
     let mut filter: Vec<String> = Vec::new();
     if silent {
         args.push("-f".into());
@@ -675,10 +692,15 @@ pub fn convert(job: &ConversionJob) -> Result<ConvertedMedia> {
         Some(path)
     };
     let m4a_path = dir.join("sticker.m4a");
+    // A video with no audio track cannot provide the audio stream; fall back
+    // to silence instead of handing ffmpeg an input with no audio to map.
+    let embedded_audio = !is_image(&job.visual_mime, &visual_ext)
+        && audio_path.is_none()
+        && !edit.mute
+        && has_audio_stream(&visual_path);
     let audio = audio_args(
         &visual_path,
-        &visual_ext,
-        &job.visual_mime,
+        embedded_audio,
         audio_path.as_deref(),
         seconds,
         &edit,
@@ -957,8 +979,7 @@ mod tests {
         };
         let silent = audio_args(
             Path::new("visual.mp4"),
-            "mp4",
-            "video/mp4",
+            true,
             None,
             3.0,
             &EditSettings {
@@ -971,8 +992,7 @@ mod tests {
 
         let custom = audio_args(
             Path::new("visual.mp4"),
-            "mp4",
-            "video/mp4",
+            true,
             Some(Path::new("audio.mp3")),
             3.0,
             &EditSettings {
@@ -988,8 +1008,7 @@ mod tests {
 
         let embedded = audio_args(
             Path::new("visual.mp4"),
-            "mp4",
-            "video/mp4",
+            true,
             None,
             3.0,
             &EditSettings {
@@ -1011,14 +1030,27 @@ mod tests {
 
         let image = audio_args(
             Path::new("visual.png"),
-            "png",
-            "image/png",
+            false,
             None,
             3.0,
             &EditSettings::default(),
             Path::new("out.m4a"),
         );
         assert!(double(&image, ("-i", "anullsrc=r=48000:cl=mono")));
+
+        let video_without_audio = audio_args(
+            Path::new("visual.mp4"),
+            false,
+            None,
+            3.0,
+            &EditSettings::default(),
+            Path::new("out.m4a"),
+        );
+        assert!(double(
+            &video_without_audio,
+            ("-i", "anullsrc=r=48000:cl=mono")
+        ));
+        assert!(!double(&video_without_audio, ("-i", "visual.mp4")));
     }
 
     #[test]
@@ -1113,6 +1145,59 @@ mod tests {
         assert_eq!(&webp[8..12], b"WEBP");
         assert!(webp.len() <= MAX_STICKER_BYTES);
         assert!(!audio.is_empty());
+        assert!(audio.len() <= MAX_AUDIO_BYTES);
+    }
+
+    #[test]
+    fn ffmpeg_conversion_falls_back_to_silence_for_a_video_without_audio() {
+        let probe = Command::new("ffmpeg").arg("-version").output();
+        if !probe.is_ok_and(|output| output.status.success()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("silent.mp4");
+        let generated = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=10:duration=1",
+                "-c:v",
+                "mpeg4",
+                "-q:v",
+                "5",
+            ])
+            .arg(&source)
+            .status();
+        if !generated.is_ok_and(|status| status.success()) {
+            return;
+        }
+        let visual = fs::read(&source).unwrap();
+        let job = ConversionJob {
+            id: "silent-video-test".into(),
+            visual_name: "silent.mp4".into(),
+            visual_mime: "video/mp4".into(),
+            visual,
+            audio_name: None,
+            audio_mime: None,
+            audio: Vec::new(),
+            seconds: 1.0,
+            pack: String::new(),
+            author: String::new(),
+            edit: EditSettings::default(),
+            started_at: Instant::now(),
+        };
+        let media = convert(&job).unwrap();
+        assert_eq!(media.mime, "audio/m4a");
+        let audio = decode_base64(&media.ogg_base64).unwrap();
+        assert!(
+            audio.len() > 16,
+            "a silent video should still produce an audio track"
+        );
         assert!(audio.len() <= MAX_AUDIO_BYTES);
     }
 
