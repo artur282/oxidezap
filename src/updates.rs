@@ -1119,11 +1119,13 @@ fn extract_binary_to_executable(
 
 /// Zip archives created by some Windows tools store entry names with
 /// backslashes; normalize them to the forward slashes of the zip spec.
+#[cfg(any(target_os = "windows", test))]
 fn normalize_zip_entry_name(name: &str) -> String {
     name.replace('\\', "/").trim_start_matches("./").to_string()
 }
 
 /// Temporary names used while replacing a running Windows executable.
+#[cfg(any(target_os = "windows", test))]
 fn is_stale_update_backup(name: &str) -> bool {
     name.starts_with(".oxidezap-old-")
         && name.ends_with(".exe")
@@ -1133,6 +1135,7 @@ fn is_stale_update_backup(name: &str) -> bool {
 
 /// Removes leftover `.oxidezap-old-*.exe` backups in `directory`. A backup
 /// that is still the running executable cannot be removed yet.
+#[cfg(any(target_os = "windows", test))]
 fn remove_stale_update_backups(directory: &Path) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
@@ -1150,8 +1153,8 @@ fn remove_stale_update_backups(directory: &Path) {
 
 /// Cleans up old executable backups left by previous updates. Called once at
 /// startup on Windows.
+#[cfg(target_os = "windows")]
 pub fn cleanup_stale_update_backups() {
-    #[cfg(target_os = "windows")]
     if let Ok(executable) = std::env::current_exe()
         && let Some(directory) = executable.parent()
     {
