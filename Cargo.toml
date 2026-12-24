@@ -1,6 +1,6 @@
 [package]
 name = "oxidezap"
-version = "1.2.2"
+version = "1.2.3"
 edition = "2024"
 rust-version = "1.92"
 description = "A lightweight, native WhatsApp Web desktop client for Linux, built with Rust and GPUI."
