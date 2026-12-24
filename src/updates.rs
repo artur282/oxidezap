@@ -671,7 +671,8 @@ fn fetch_latest_release() -> Option<Release> {
 /// Uses the desktop's `curl`, which keeps the Rust dependency graph unchanged
 /// and uses the system TLS trust store. A missing binary falls through to wget.
 fn fetch_with_curl() -> Option<Vec<u8>> {
-    let output = Command::new("curl")
+    let mut command = Command::new("curl");
+    command
         .args([
             "--silent",
             "--fail",
@@ -691,9 +692,9 @@ fn fetch_with_curl() -> Option<Vec<u8>> {
             LATEST_RELEASE_URL,
         ])
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .stderr(Stdio::null());
+    crate::platform::no_console_window(&mut command);
+    let output = command.output().ok()?;
     if !output.status.success() {
         debug!(
             status = ?output.status.code(),
@@ -705,7 +706,8 @@ fn fetch_with_curl() -> Option<Vec<u8>> {
 }
 
 fn fetch_with_wget() -> Option<Vec<u8>> {
-    let output = Command::new("wget")
+    let mut command = Command::new("wget");
+    command
         .args([
             "--quiet",
             "--output-document=-",
@@ -718,9 +720,9 @@ fn fetch_with_wget() -> Option<Vec<u8>> {
             LATEST_RELEASE_URL,
         ])
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .stderr(Stdio::null());
+    crate::platform::no_console_window(&mut command);
+    let output = command.output().ok()?;
     if !output.status.success() {
         debug!(
             status = ?output.status.code(),
@@ -1208,7 +1210,8 @@ fn download_capped(
 }
 
 fn curl_to(url: &str, destination: &Path) -> Option<()> {
-    let output = Command::new("curl")
+    let mut command = Command::new("curl");
+    command
         .args([
             "--silent",
             "--fail",
@@ -1228,9 +1231,9 @@ fn curl_to(url: &str, destination: &Path) -> Option<()> {
         .arg(destination)
         .arg(url)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .stderr(Stdio::null());
+    crate::platform::no_console_window(&mut command);
+    let output = command.output().ok()?;
     if !output.status.success() {
         debug!(
             status = ?output.status.code(),
@@ -1264,13 +1267,14 @@ fn wget_download_args(url: &str) -> Option<Vec<String>> {
 
 fn wget_to(url: &str, destination: &Path) -> Option<()> {
     let args = wget_download_args(url)?;
-    let mut child = Command::new("wget")
+    let mut command = Command::new("wget");
+    command
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    crate::platform::no_console_window(&mut command);
+    let mut child = command.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let copied = (|| -> Option<()> {
         let mut options = fs::OpenOptions::new();

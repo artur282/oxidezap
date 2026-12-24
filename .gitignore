@@ -1,5 +1,7 @@
 /target
 /dist
+# Downloaded by scripts/build-installer.ps1; not part of the repository.
+/packaging/windows/MicrosoftEdgeWebview2Setup.exe
 *.log
 .env
 .idea/

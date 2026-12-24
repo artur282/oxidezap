@@ -1000,10 +1000,13 @@ const PASTE_HELPER: &str = r#"
 fn ffmpeg_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
-        std::process::Command::new("ffmpeg")
+        let mut command = std::process::Command::new("ffmpeg");
+        command
             .arg("-version")
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        crate::platform::no_console_window(&mut command);
+        command
             .status()
             .map(|status| status.success())
             .unwrap_or(false)

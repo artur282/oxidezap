@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 #[macro_use]
 mod i18n;
 mod app;
@@ -351,6 +353,8 @@ fn parse_dnd(value: &str) -> Result<DndMode, String> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    attach_parent_console();
     restrict_process_umask();
 
     // WhatsApp Web's calling stack needs SharedArrayBuffer. JavaScriptCore
@@ -818,6 +822,48 @@ fn restrict_process_umask() {
 
 #[cfg(not(unix))]
 fn restrict_process_umask() {}
+
+/// Release builds use the Windows GUI subsystem so launching OxideZap from
+/// Explorer or the Start Menu never opens a console window. When the app is
+/// started from an existing console instead, attach to it so `--help`,
+/// `--version` and the other CLI actions can still print.
+#[cfg(target_os = "windows")]
+fn attach_parent_console() {
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        SetStdHandle,
+    };
+
+    // SAFETY: these calls only attach this process to the parent console and
+    // update its standard output handles at the very start of main.
+    unsafe {
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return;
+        }
+        let console_path: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
+        for handle_id in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let current = GetStdHandle(handle_id);
+            if current.is_null() || current == INVALID_HANDLE_VALUE {
+                let console = CreateFileW(
+                    console_path.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                );
+                if !console.is_null() && console != INVALID_HANDLE_VALUE {
+                    SetStdHandle(handle_id, console);
+                }
+            }
+        }
+    }
+}
 
 fn smoke_paths() -> Result<Paths> {
     let root = std::env::temp_dir().join(format!("oxidezap-smoke-{}", std::process::id()));

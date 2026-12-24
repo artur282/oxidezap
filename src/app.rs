@@ -5381,7 +5381,9 @@ fn open_account_window_deferred(model: Entity<AppModel>, account_id: String, cx:
         window_bounds: Some(window_bounds),
         titlebar: Some(TitlebarOptions {
             title: Some(SharedString::from(account_window_title(&account.name))),
-            appears_transparent: false,
+            // gpui-fast hides the native Windows title bar only when this flag
+            // is set; the account view draws its own title bar and controls.
+            appears_transparent: cfg!(target_os = "windows"),
             traffic_light_position: None,
         }),
         focus: true,

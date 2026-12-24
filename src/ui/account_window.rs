@@ -3,7 +3,7 @@ use std::time::Duration;
 use gpui::{
     App, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable, IntoElement,
     KeyDownEvent, MouseButton, Render, ResizeEdge, Role, SharedString, Subscription, Window,
-    WindowCompositionSurface, div, prelude::*, px, rgb, rgba,
+    WindowCompositionSurface, WindowControlArea, div, prelude::*, px, rgb, rgba,
 };
 use raw_window_handle::RawWindowHandle;
 
@@ -96,14 +96,7 @@ impl AccountWindow {
         if self.native_registered {
             return None;
         }
-        use raw_window_handle::HasWindowHandle;
-        let raw = <Window as HasWindowHandle>::window_handle(window)
-            .ok()?
-            .as_raw();
-        let RawWindowHandle::Win32(handle) = raw else {
-            return None;
-        };
-        let hwnd = handle.hwnd.get() as usize as u64;
+        let hwnd = native_window_handle(window)?;
         self.native_registered = true;
         let account_id = self.account_id.clone();
         self.model.update(cx, |model, _| {
@@ -357,13 +350,21 @@ impl Render for AccountWindow {
             .px(px(12.))
             .h_full()
             .flex_1()
+            // gpui-fast on Windows implements window dragging through native
+            // hit testing when the drag area is tagged; X11 uses the mouse
+            // down handler below.
+            .when(cfg!(target_os = "windows"), |element| {
+                element.window_control_area(WindowControlArea::Drag)
+            })
             .on_mouse_down(MouseButton::Left, |_event, window, _cx| {
                 window.start_window_move();
             })
-            .on_click(|event, window, _cx| {
-                if event.click_count() == 2 {
-                    window.titlebar_double_click();
-                }
+            .when(!cfg!(target_os = "windows"), |element| {
+                element.on_click(|event, window, _cx| {
+                    if event.click_count() == 2 {
+                        window.titlebar_double_click();
+                    }
+                })
             })
             .child(account_avatar(&identity, 22.0, theme))
             .child(
@@ -544,7 +545,7 @@ impl Render for AccountWindow {
                                 theme,
                                 false,
                                 cx.listener(|_this, _event, window, _cx| {
-                                    window.zoom_window();
+                                    toggle_window_maximized(window);
                                 }),
                             ))
                             .child(titlebar_button(
@@ -889,4 +890,28 @@ fn resize_handle(
         .on_mouse_down(MouseButton::Left, move |_event, window, _cx| {
             window.start_window_resize(edge);
         })
+}
+
+#[cfg(target_os = "windows")]
+fn native_window_handle(window: &Window) -> Option<crate::platform::NativeWindow> {
+    use raw_window_handle::HasWindowHandle;
+
+    let raw = <Window as HasWindowHandle>::window_handle(window)
+        .ok()?
+        .as_raw();
+    match raw {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as usize as u64),
+        _ => None,
+    }
+}
+
+fn toggle_window_maximized(window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(hwnd) = native_window_handle(window) {
+            crate::platform::toggle_window_maximized(hwnd);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    window.zoom_window();
 }

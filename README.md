@@ -168,6 +168,14 @@ cargo build --release
 
 The Windows build produces `target\release\oxidezap.exe` and requires the WebView2 Runtime at run time. Cross-checking the Windows target from Linux is also possible with `cargo check --target x86_64-pc-windows-gnu` after installing that rustup target.
 
+To build the Inno Setup installer from the release build:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -SkipBuild
+```
+
+It writes `dist\oxidezap-v<version>-x86_64-windows-setup.exe`, requires Inno Setup 6, and downloads the Microsoft WebView2 Evergreen bootstrapper into `packaging\windows\` if it is not already present. Pass `-CertificateThumbprint <sha1>` to sign the executable and installer with an installed Authenticode certificate.
+
 ## Install
 
 The installer is user-local and does not require root. Release tags also publish [Flatpak](#flatpak) and [AppImage](#appimage) bundles; `install.sh` remains the recommended path for development and for a native, un-sandboxed install.
@@ -221,7 +229,7 @@ update-desktop-database ~/.local/share/applications
 
 ### Windows
 
-Each release publishes `oxidezap-vVERSION-x86_64-windows.zip` and a standalone `oxidezap-vVERSION-x86_64-windows.exe`. Download and run the standalone executable, or extract the zip and run `oxidezap.exe` (the zip also includes the README and license). The app uses the system WebView2 Runtime and stores its data under `%APPDATA%\oxidezap\` and `%LOCALAPPDATA%\oxidezap\`. Launch at login writes a per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry. Automatic updates replace `oxidezap.exe` in place using the same signed checksum manifest as the Linux builds. Keep `ffmpeg.exe` on `PATH` if you want the host sound sticker converter; without it, the WebCodecs browser fallback is used.
+Each release publishes `oxidezap-vVERSION-x86_64-windows-setup.exe`, `oxidezap-vVERSION-x86_64-windows.zip`, and a standalone `oxidezap-vVERSION-x86_64-windows.exe`. The setup installs OxideZap per-user by default without elevation (`/ALLUSERS` requests elevation for an all-users install), creates Start Menu entries, an optional desktop shortcut and an uninstaller, and installs the Microsoft Edge WebView2 Runtime only when it is missing. The setup is unsigned unless a certificate is configured, so Windows SmartScreen may warn on first run. Download and run the setup for a normal installation, or run the standalone executable or extract the zip (the zip also includes the README and license) to use OxideZap without installing it. The app uses the system WebView2 Runtime and stores its data under `%APPDATA%\oxidezap\` and `%LOCALAPPDATA%\oxidezap\`. Launch at login writes a per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry. Automatic updates replace `oxidezap.exe` in place using the same signed checksum manifest as the Linux builds, so the install directory must be writable by the user (the default per-user install is). Keep `ffmpeg.exe` on `PATH` if you want the host sound sticker converter; without it, the WebCodecs browser fallback is used.
 
 ### Flatpak
 
@@ -713,7 +721,7 @@ packaging/appimage/build-appimage.sh
 
 The Flatpak manifest builds Cargo offline from the vendored crate sources in `packaging/flatpak/cargo-sources.json`, generated from `Cargo.lock` with [`flatpak-cargo-generator`](https://github.com/flatpak/flatpak-builder-tools/tree/master/cargo); the build sandbox needs no network access. Regenerate the JSON file after dependency changes. The AppImage script verifies the appimagetool SHA-256 before using it and sets `SOURCE_DATE_EPOCH` from the last commit when it is not already set.
 
-CI validates the Flatpak manifest and its vendored cargo sources JSON, desktop entries, AppStream metadata, and shell scripts on every push. The release workflow builds the x86_64 and aarch64 tarballs, Flatpak, and AppImage on `v*` tags and publishes all four assets on clean Ubuntu runners. A release should still be smoke-tested on a clean desktop before it is announced, because the Flatpak sandbox changes tray, notification, and audio behavior.
+CI validates the Flatpak manifest and its vendored cargo sources JSON, desktop entries, AppStream metadata, and shell scripts on every push. The release workflow builds the x86_64 and aarch64 tarballs, Flatpak, AppImage, and the Windows installer, zip and standalone executable on `v*` tags and publishes the assets on clean runners. A release should still be smoke-tested on a clean desktop before it is announced, because the Flatpak sandbox changes tray, notification, and audio behavior.
 
 ## Roadmap
 

@@ -11,7 +11,12 @@ pub use crate::x11::{WindowInfo, X11 as Native, select_account_window};
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
-pub use windows::{Native, start_system_lock_watchers};
+pub use windows::{Native, no_console_window, start_system_lock_watchers, toggle_window_maximized};
+
+/// Prevents a console window from flashing when a GUI process spawns a
+/// console program such as `curl`, `wget` or `ffmpeg` on Windows.
+#[cfg(not(target_os = "windows"))]
+pub fn no_console_window(_command: &mut std::process::Command) {}
 
 #[cfg(target_os = "linux")]
 pub type RestartGuard = std::os::unix::net::UnixStream;

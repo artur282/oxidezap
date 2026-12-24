@@ -15,8 +15,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPU
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetMessageW, HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible, IsZoomed, MSG, RegisterClassExW,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, WNDCLASSEXW, WS_POPUP,
+    SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage, WNDCLASSEXW,
+    WS_POPUP,
 };
 
 use crate::app::SystemLockEvent;
@@ -36,6 +37,30 @@ pub struct Native;
 
 fn hwnd(window: NativeWindow) -> HWND {
     window as usize as HWND
+}
+
+/// Keeps Windows from opening a console window for a console-subsystem child
+/// process spawned by this GUI app.
+pub fn no_console_window(command: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+/// Maximizes or restores a GPUI window, like the title bar button and
+/// double-click do on the other platforms. `ShowWindowAsync` keeps the
+/// resulting move/size callbacks out of the current GPUI input dispatch.
+pub fn toggle_window_maximized(window: NativeWindow) {
+    // SAFETY: the HWND belongs to the GPUI window tracked by the model.
+    unsafe {
+        let hwnd = hwnd(window);
+        if IsZoomed(hwnd) != 0 {
+            ShowWindowAsync(hwnd, SW_RESTORE);
+        } else {
+            ShowWindowAsync(hwnd, SW_MAXIMIZE);
+        }
+    }
 }
 
 impl Native {
@@ -80,28 +105,16 @@ impl Native {
 
     pub fn configure(
         &self,
-        window: NativeWindow,
-        x: i32,
-        y: i32,
-        width: u32,
-        height: u32,
+        _window: NativeWindow,
+        _x: i32,
+        _y: i32,
+        _width: u32,
+        _height: u32,
     ) -> Result<()> {
-        let hwnd = hwnd(window);
-        // SAFETY: the HWND belongs to this process; SetWindowPos only repositions it.
-        let ok = unsafe {
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                x,
-                y,
-                width.min(i32::MAX as u32) as i32,
-                height.min(i32::MAX as u32) as i32,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            )
-        };
-        if ok == 0 {
-            warn!("SetWindowPos failed while configuring an account window");
-        }
+        // GPUI creates and places Windows windows from the saved WindowBounds
+        // and resizes them through its executor. Calling SetWindowPos here
+        // would synchronously deliver WM_MOVE while the model still borrows
+        // the app, re-entering GPUI's async move callback and panicking.
         Ok(())
     }
 
@@ -186,10 +199,11 @@ impl Native {
     }
 
     pub fn leave_maximized(&self, window: NativeWindow) -> Result<()> {
-        // SAFETY: restoring a process-owned window.
+        // SAFETY: restoring a process-owned window without re-entering GPUI's
+        // move/size callbacks during the current app borrow.
         unsafe {
             if IsZoomed(hwnd(window)) != 0 {
-                ShowWindow(hwnd(window), SW_RESTORE);
+                ShowWindowAsync(hwnd(window), SW_RESTORE);
             }
         }
         Ok(())
