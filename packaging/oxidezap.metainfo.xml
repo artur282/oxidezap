@@ -31,6 +31,18 @@
     <binary>oxidezap</binary>
   </provides>
   <releases>
+    <release version="1.2.1" date="2026-12-24">
+      <description>
+        <p>Windows releases now ship an Inno Setup installer next to the zip
+        and standalone executable, with the application icon and version
+        resource embedded in oxidezap.exe. Release builds use the Windows GUI
+        subsystem so launching the app no longer opens a console window, and
+        the account window hides the native title bar so only the in-app title
+        bar remains, with native drag, maximize/restore, minimize and close.
+        Creating a sound sticker from a video without an audio track now falls
+        back to silence instead of failing the ffmpeg conversion.</p>
+      </description>
+    </release>
     <release version="1.2.0" date="2026-12-20">
       <description>
         <p>The sound sticker editor now previews the cropped clip and exposes
