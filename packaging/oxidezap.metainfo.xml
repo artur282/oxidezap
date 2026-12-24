@@ -31,7 +31,7 @@
     <binary>oxidezap</binary>
   </provides>
   <releases>
-    <release version="1.2.1" date="2026-12-24">
+    <release version="1.2.2" date="2026-12-24">
       <description>
         <p>Windows releases now ship an Inno Setup installer next to the zip
         and standalone executable, with the application icon and version
