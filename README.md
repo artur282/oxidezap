@@ -24,7 +24,7 @@ OxideZap is an open-source **WhatsApp Web desktop client for Linux and Windows**
 
 The native shell is written in **Rust** and rendered with **[GPUI](https://gpui.rs)**, the GPU-accelerated UI framework behind [Zed](https://zed.dev). The WhatsApp Web page itself runs in **WebKitGTK** on Linux, the web engine already shipped by most Linux distributions, and in the system **WebView2 Runtime** on Windows. There is no Electron, no bundled Chromium, and no Node.js runtime. OxideZap can also create and send sound stickers from a video, GIF or image directly in WhatsApp Web.
 
-OxideZap 1.2.3 implements the features described below. Linux with X11 or XWayland and 64-bit Windows 10/11 with WebView2 are supported; the Linux build exposes AT-SPI accessibility semantics and both builds store manual proxy passwords in the OS keyring (Secret Service on Linux, Credential Manager on Windows). See [Limitations](#limitations) for native Wayland, Windows feature gaps, and packaging constraints.
+OxideZap 1.2.4 implements the features described below. Linux with X11 or XWayland and 64-bit Windows 10/11 with WebView2 are supported; the Linux build exposes AT-SPI accessibility semantics and both builds store manual proxy passwords in the OS keyring (Secret Service on Linux, Credential Manager on Windows). See [Limitations](#limitations) for native Wayland, Windows feature gaps, and packaging constraints.
 
 ## Why GPUI?
 
@@ -236,7 +236,7 @@ Each release publishes `oxidezap-vVERSION-x86_64-windows-setup.exe`, `oxidezap-v
 Each release publishes `oxidezap-vVERSION-x86_64.flatpak`. The bundle targets the GNOME 51 runtime and exports the desktop entry, icon, AppStream metadata, and the `whatsapp://` handler.
 
 ```bash
-flatpak install --user ./oxidezap-v1.2.3-x86_64.flatpak
+flatpak install --user ./oxidezap-v1.2.4-x86_64.flatpak
 # If the desktop did not register the handler automatically:
 xdg-mime default io.github.artur282.OxideZap.desktop x-scheme-handler/whatsapp
 flatpak run io.github.artur282.OxideZap
@@ -277,10 +277,10 @@ Each release publishes `oxidezap-vVERSION-x86_64.AppImage`. It bundles the Oxide
 On top of the [system requirements](#requirements), the AppImage needs glibc 2.39 or newer (it is built on Ubuntu 24.04) and FUSE support to mount it: a `/dev/fuse` device and a setuid `fusermount`/`fusermount3` helper (`fuse3` on Ubuntu 24.04). The pinned static runtime does not need `libfuse2`. Without FUSE, use the runtime's extract-and-run flag:
 
 ```bash
-chmod +x oxidezap-v1.2.3-x86_64.AppImage
-./oxidezap-v1.2.3-x86_64.AppImage
+chmod +x oxidezap-v1.2.4-x86_64.AppImage
+./oxidezap-v1.2.4-x86_64.AppImage
 # or, without FUSE:
-./oxidezap-v1.2.3-x86_64.AppImage --appimage-extract-and-run
+./oxidezap-v1.2.4-x86_64.AppImage --appimage-extract-and-run
 ```
 
 `AppRun` checks the dynamic linker before starting and prints the package names to install when WebKitGTK, GTK 3, or another required library is missing. To integrate the AppImage with the desktop and the `whatsapp://` handler, use AppImageLauncher or extract the desktop entry and icon with `--appimage-extract` and install them manually. There is no uninstall step: remove the AppImage file. Settings and accounts remain in the native paths under `~/.config/oxidezap/` and `~/.local/share/oxidezap/`.
@@ -399,7 +399,7 @@ Every action is forwarded to the running instance over the local single-instance
 `--status` prints stable `key: value` lines:
 
 ```text
-version: 1.2.3
+version: 1.2.4
 running: true
 accounts: 2
 active_account: 8a4e...
@@ -741,7 +741,8 @@ CI validates the Flatpak manifest and its vendored cargo sources JSON, desktop e
 - [x] v1.1.0: native AT-SPI accessibility semantics, Secret Service keyring storage for manual proxy passwords, CI Xvfb GUI smoke test, and XDG desktop quick actions
 - [x] v1.2.0: sound sticker editor with crop, trim, audio and quality controls, and a Windows port using WebView2, native tray, global shortcuts, toasts, lock watchers, autostart, single-instance IPC, zip updates, and Windows CI/release artifacts
 - [x] v1.2.2: Windows Inno Setup installer with embedded app icon and version resource, GUI-subsystem release build without a console window, single in-app title bar with working drag, maximize/restore, minimize and close, and silent-video sound stickers that fall back to silence
-- [x] v1.2.3: no-crop fit framing for sound stickers, full-video default duration up to 2 minutes, stronger automatic compression for heavy videos, and Windows automatic updates that reliably extract the release zip
+- [x] v1.2.3: no-crop fit framing for sound stickers, full-video default duration up to 2 minutes, and stronger automatic compression for heavy videos
+- [x] v1.2.4: Windows automatic updates extract the release archives reliably (tag-only root folder, forward-slash zip entries, separator-tolerant lookup) and prune old executable backups
 - [x] Distribution packaging: Flatpak and AppImage artifacts, plus x86_64 and aarch64 tarballs
 - [ ] Native Wayland support without XWayland
 - [ ] Flathub publication

@@ -31,6 +31,14 @@
     <binary>oxidezap</binary>
   </provides>
   <releases>
+    <release version="1.2.4" date="2026-12-24">
+      <description>
+        <p>Dependency-free Windows automatic updates now work from the GitHub
+        releases: release archives use the tag-only root folder the updater
+        expects and forward-slash zip entries, the updater accepts either path
+        separator, and leftover executable backups are removed on startup.</p>
+      </description>
+    </release>
     <release version="1.2.3" date="2026-12-24">
       <description>
         <p>The sound sticker editor can now keep the whole frame without
@@ -38,9 +46,7 @@
         square crop editor. Videos start with their full duration (up to two
         minutes), and long or heavy clips compress further through an extended
         automatic size, frame-rate and quality ladder with a duration-scaled
-        ffmpeg timeout and a larger input limit. Windows automatic updates now
-        extract release zips reliably, accept either path separator, and clean
-        up leftover executable backups on startup.</p>
+        ffmpeg timeout and a larger input limit.</p>
       </description>
     </release>
     <release version="1.2.2" date="2026-12-24">
