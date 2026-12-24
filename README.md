@@ -168,6 +168,14 @@ cargo build --release
 
 The Windows build produces `target\release\oxidezap.exe` and requires the WebView2 Runtime at run time. Cross-checking the Windows target from Linux is also possible with `cargo check --target x86_64-pc-windows-gnu` after installing that rustup target.
 
+To build the Inno Setup installer from the release build:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -SkipBuild
+```
+
+It writes `dist\oxidezap-v<version>-x86_64-windows-setup.exe`, requires Inno Setup 6, and downloads the Microsoft WebView2 bootstrapper into `packaging\windows\` if it is not already present. Pass `-CertificateThumbprint <sha1>` to sign the executable and installer with an installed Authenticode certificate.
+
 ## Install
 
 The installer is user-local and does not require root. Release tags also publish [Flatpak](#flatpak) and [AppImage](#appimage) bundles; `install.sh` remains the recommended path for development and for a native, un-sandboxed install.
@@ -221,7 +229,7 @@ update-desktop-database ~/.local/share/applications
 
 ### Windows
 
-Each release publishes `oxidezap-vVERSION-x86_64-windows.zip` and a standalone `oxidezap-vVERSION-x86_64-windows.exe`. Download and run the standalone executable, or extract the zip and run `oxidezap.exe` (the zip also includes the README and license). The app uses the system WebView2 Runtime and stores its data under `%APPDATA%\oxidezap\` and `%LOCALAPPDATA%\oxidezap\`. Launch at login writes a per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry. Automatic updates replace `oxidezap.exe` in place using the same signed checksum manifest as the Linux builds. Keep `ffmpeg.exe` on `PATH` if you want the host sound sticker converter; without it, the WebCodecs browser fallback is used.
+Each release publishes `oxidezap-vVERSION-x86_64-windows-setup.exe`, `oxidezap-vVERSION-x86_64-windows.zip`, and a standalone `oxidezap-vVERSION-x86_64-windows.exe`. The setup installs OxideZap per-user by default (all-users installs ask for elevation), creates Start Menu entries, an optional desktop shortcut and an uninstaller, and installs the WebView2 Evergreen Runtime only when it is missing. The setup is unsigned unless the release is built with a code-signing certificate, so Windows SmartScreen may warn on first run. Download and run the standalone executable, or extract the zip and run `oxidezap.exe` (the zip also includes the README and license). The app uses the system WebView2 Runtime and stores its data under `%APPDATA%\oxidezap\` and `%LOCALAPPDATA%\oxidezap\`. Launch at login writes a per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry. Automatic updates replace `oxidezap.exe` in place using the same signed checksum manifest as the Linux builds. Keep `ffmpeg.exe` on `PATH` if you want the host sound sticker converter; without it, the WebCodecs browser fallback is used.
 
 ### Flatpak
 

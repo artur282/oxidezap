@@ -65,6 +65,25 @@ const last = ogg.subarray(ogg.length - (27 + 3 + 6));
 assert.equal(last[5], 4);
 assert.equal(new DataView(last.buffer, last.byteOffset, last.byteLength).getBigInt64(6, true), 3192n);
 
+// OpusTags must end with the mandatory user-comment count. Omitting it makes
+// Kaleidoscope reject the sticker audio as dangerous (WhatsApp refuses to play).
+const pages = [];
+for (let at = 0; at + 27 <= ogg.length;) {
+  const segments = ogg[at + 26];
+  const lacing = ogg.subarray(at + 27, at + 27 + segments);
+  const bodyLength = lacing.reduce((sum, value) => sum + value, 0);
+  pages.push({ flags: ogg[at + 5], body: ogg.subarray(at + 27 + segments, at + 27 + segments + bodyLength) });
+  at += 27 + segments + bodyLength;
+}
+assert.ok(pages.length >= 2);
+const tags = pages[1].body;
+assert.equal(String.fromCharCode(...tags.subarray(0, 8)), 'OpusTags');
+const tagsView = new DataView(tags.buffer, tags.byteOffset, tags.byteLength);
+const vendorLength = tagsView.getUint32(8, true);
+assert.equal(vendorLength, 'OxideZap'.length);
+assert.equal(tags.length, 12 + vendorLength + 4);
+assert.equal(tagsView.getUint32(12 + vendorLength, true), 0);
+
 // Base64 helpers round trip binary data.
 const binary = new Uint8Array([0, 1, 2, 250, 251, 255]);
 assert.equal(api.bytesToBase64(binary), 'AAEC+vv/');

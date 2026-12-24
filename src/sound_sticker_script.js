@@ -271,11 +271,22 @@
     video.src = url;
   });
 
-  const createFrameEncoder = async (side, fps) => {
+  const withTimeout = (promise, ms, message) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    promise.then((value) => { clearTimeout(timer); resolve(value); },
+      (error) => { clearTimeout(timer); reject(error); });
+  });
+
+  const createFrameEncoder = async (side, fps, durationSeconds, stepUs, bitrateOverride) => {
     if (typeof VideoEncoder === 'undefined') return null;
+    // Derive the bitrate from the requested duration so long stickers still
+    // fit WhatsApp's 1 MB limit; candidates can override it for lower fallbacks.
+    const targetBits = MAX_STICKER_BYTES * 8 * 0.45;
+    const bitrate = bitrateOverride || Math.max(60000, Math.min(400000,
+      Math.round(targetBits / Math.max(0.3, durationSeconds))));
     const candidates = [
-      { codec: 'vp8', width: side, height: side, bitrate: 250000, framerate: fps, latencyMode: 'quality' },
-      { codec: 'vp8', width: side, height: side, bitrate: 250000, framerate: fps },
+      { codec: 'vp8', width: side, height: side, bitrate, framerate: fps, latencyMode: 'quality' },
+      { codec: 'vp8', width: side, height: side, bitrate, framerate: fps },
     ];
     const outputs = [];
     let failure = null;
@@ -310,17 +321,39 @@
     let index = 0;
     return {
       async encode(source) {
-        const frame = new VideoFrame(source, { timestamp: Math.round(index * 1e6 / fps) });
+        // WebCodecs drops frames when its queue is flooded; waiting for it to
+        // drain keeps every captured frame and preserves the selected range.
+        const deadline = Date.now() + 30000;
+        while (typeof encoder.encodeQueueSize === 'number' && encoder.encodeQueueSize > 2) {
+          if (failure) throw failure;
+          if (Date.now() > deadline) throw new Error('The video encoder stalled');
+          await new Promise((resolve) => setTimeout(resolve, 4));
+        }
+        const frame = new VideoFrame(source, { timestamp: Math.round(index * stepUs) });
         index += 1;
         encoder.encode(frame, { keyFrame: true });
         frame.close();
         if (failure) throw failure;
       },
-      async finish() {
-        await encoder.flush();
-        encoder.close();
+      async finish(expected, durationMs) {
+        try {
+          await withTimeout(encoder.flush(), 30000, 'The video encoder did not finish in time');
+        } finally {
+          encoder.close();
+        }
         if (failure) throw failure;
-        return outputs.map((bytes) => ({ payload: chunk('VP8 ', bytes), alpha: false }));
+        if (!outputs.length) throw new Error('The video encoder produced no frames');
+        report('info', 'frame-encoder-result', { expected, encoded: outputs.length });
+        // Spread the requested duration over the frames we actually got so a
+        // platform encoder cannot shorten the loop and make the video repeat.
+        const total = Math.max(1, Math.round(durationMs));
+        const base = Math.floor(total / outputs.length);
+        let remainder = total - base * outputs.length;
+        return outputs.map((bytes) => {
+          const extra = remainder > 0 ? 1 : 0;
+          if (remainder > 0) remainder -= 1;
+          return { payload: chunk('VP8 ', bytes), alpha: false, durationMs: Math.max(1, base + extra) };
+        });
       },
     };
   };
@@ -329,7 +362,10 @@
     const durationMs = Math.max(300, Math.round(options.duration * 1000));
     const count = Math.min(MAX_FRAMES, Math.max(1, Math.round(options.duration * options.fps)));
     const stepMs = durationMs / count;
-    const encoder = await createFrameEncoder(options.side, options.fps);
+    const effectiveFps = Math.max(1, Math.min(60, count / Math.max(0.3, options.duration)));
+    const stepUs = Math.max(1, Math.round((options.duration * 1e6) / count));
+    const encoder = await createFrameEncoder(options.side, effectiveFps, options.duration, stepUs,
+      options.bitrate);
     const canvas = new OffscreenCanvas(options.side, options.side);
     const context = canvas.getContext('2d');
     const frames = [];
@@ -346,11 +382,7 @@
     };
     const finish = () => {
       if (!encoder) return frames;
-      return encoder.finish().then((encoded) => encoded.map((frame, index) => ({
-        ...frame, durationMs: index === encoded.length - 1
-          ? Math.max(1, durationMs - Math.round(stepMs) * (encoded.length - 1))
-          : Math.round(stepMs),
-      })));
+      return encoder.finish(count, durationMs);
     };
 
     if (mime.startsWith('video/')) {
@@ -514,10 +546,14 @@
     new DataView(head.buffer).setUint16(10, preSkip, true);
     new DataView(head.buffer).setUint32(12, SAMPLE_RATE, true);
     const vendor = encoder.encode('OxideZap');
-    const tags = new Uint8Array(12 + vendor.length);
+    // OpusTags = magic (8) + vendor length (4) + vendor + user comment count (4).
+    // Without the trailing comment count WhatsApp's Kaleidoscope classifier
+    // rejects the audio as dangerous and no client plays the sticker.
+    const tags = new Uint8Array(16 + vendor.length);
     tags.set(encoder.encode('OpusTags'), 0);
     new DataView(tags.buffer).setUint32(8, vendor.length, true);
     tags.set(vendor, 12);
+    new DataView(tags.buffer).setUint32(12 + vendor.length, 0, true);
     const pages = [oggPage(2, 0, serial, 0, [head]), oggPage(0, 0, serial, 1, [tags])];
     const finalGranule = preSkip + samples;
     let sequence = 2;
@@ -701,13 +737,28 @@
       fullWidth: metadata.side, fullHeight: metadata.side, isAnimated: true,
       emojis: metadata.emojis || ['🔊'],
     }));
-    const result = await prep.sendToChat({ chat, options: { stickerAudio } });
+    const result = await prep.sendToChat({ chat, options: { stickerAudio }, stickerAudio });
     const ok = waModule('WAWebSendMsgResultAction').SendMsgResult.OK;
     if (result && result.messageSendResult !== ok) throw new Error('WhatsApp rejected the sticker');
     const msg = result && result.msg;
-    report('info', 'message-audio', {
-      hasStickerAudio: !!(msg && (msg.stickerAudio || (msg.attributes && msg.attributes.stickerAudio))),
-    });
+    // The sender's own copy is never downloaded/decoded, so WhatsApp never
+    // fills mediaData.stickerSoundSha256 from the WebP metadata. Linking the
+    // audio hash here makes the sent bubble a sound sticker immediately.
+    if (msg && msg.mediaData && stickerAudio && stickerAudio.filehash != null) {
+      try {
+        msg.mediaData.stickerSoundSha256 = stickerAudio.filehash;
+      } catch (_error) { /* older WhatsApp Web builds */ }
+    }
+    const hasStickerAudio = !!(msg && (msg.stickerAudio
+      || (msg.attributes && msg.attributes.stickerAudio)));
+    let linked = false;
+    try {
+      linked = !!(msg && waModule('WAWebStickerSoundLink').isStickerSoundLinked(msg));
+    } catch (_error) { /* link module unavailable */ }
+    report('info', 'message-audio', { hasStickerAudio, linked });
+    if (!hasStickerAudio) {
+      throw new Error('WhatsApp sent the sticker without audio. This WhatsApp Web build may not support sound stickers yet.');
+    }
     return result;
   };
 
@@ -815,12 +866,12 @@
     return { webp, ogg: oggBytes };
   };
 
-  const sendPrepared = async (webp, ogg, seconds, mime, pack, author) => {
+  const sendPrepared = async (webp, ogg, seconds, mime, pack, author, side) => {
     await waitForWhatsApp();
     const gating = enableSoundStickers();
     report('info', 'gating', { enabled: gating });
     const stickerAudio = await uploadAudio(ogg, seconds, mime);
-    await sendSticker(webp, stickerAudio, { side: 512 });
+    await sendSticker(webp, stickerAudio, { side: side || 512 });
     report('info', 'sent', {
       stickerBytes: webp.length, audioBytes: ogg.length, seconds,
     });
@@ -840,6 +891,7 @@
       let oggBytes;
       let audioMime = 'audio/ogg; codecs=opus';
       const audioSeconds = seconds;
+      let stickerSide = 512;
       if (direct) {
         webpBytes = new Uint8Array(await visualBlob.arrayBuffer());
         oggBytes = new Uint8Array(await (request.audio || visualBlob).arrayBuffer());
@@ -866,10 +918,15 @@
           { side: 512, fps: 12, quality: 0.62 },
           { side: 384, fps: 10, quality: 0.55 },
           { side: 256, fps: 10, quality: 0.45 },
+          { side: 384, fps: 8, quality: 0.6, bitrate: 160000 },
+          { side: 256, fps: 8, quality: 0.55, bitrate: 120000 },
+          { side: 192, fps: 8, quality: 0.5, bitrate: 100000 },
+          { side: 192, fps: 6, quality: 0.45, bitrate: 80000 },
         ];
         for (const candidate of candidates) {
           const frames = await captureFrames(visualBlob, visualBlob.type, {
             side: candidate.side, fps: candidate.fps, quality: candidate.quality,
+            bitrate: candidate.bitrate,
             start: edit.start, duration: seconds,
             crop: { zoom: edit.zoom, x: edit.cropX, y: edit.cropY },
           }, (done, total) => report('info', 'frames', { done, total }));
@@ -877,7 +934,10 @@
           const metadata = await stickerMetadata(request.pack, request.author,
             await sha256Base64(oggBytes));
           webpBytes = buildAnimatedWebp(frames, candidate.side, exifFor(metadata));
-          if (webpBytes.length <= MAX_STICKER_BYTES) break;
+          if (webpBytes.length <= MAX_STICKER_BYTES) {
+            stickerSide = candidate.side;
+            break;
+          }
           webpBytes = null;
         }
         if (!webpBytes) {
@@ -886,7 +946,8 @@
       }
       if (oggBytes.length > MAX_AUDIO_BYTES) throw new Error('The audio is too large for a sound sticker');
       const prepared = await prepareWebp(webpBytes, oggBytes, request.pack, request.author);
-      return sendPrepared(prepared.webp, prepared.ogg, audioSeconds, audioMime, request.pack, request.author);
+      return sendPrepared(prepared.webp, prepared.ogg, audioSeconds, audioMime, request.pack,
+        request.author, stickerSide);
     } catch (error) {
       report('error', 'failed', { message: error && error.message ? error.message : String(error) });
       return { ok: false, error: error && error.message ? error.message : String(error) };
