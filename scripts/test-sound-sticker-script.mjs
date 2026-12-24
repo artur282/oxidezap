@@ -78,23 +78,45 @@ assert.deepEqual(geometry(640, 360, 1, 0.5, 0.5), { x: 140, y: 0, size: 360 });
 assert.deepEqual(geometry(640, 360, 2, 0, 1), { x: 0, y: 180, size: 180 });
 assert.deepEqual(geometry(100, 200, 4, 9, -3), { x: 75, y: 0, size: 25 });
 
+const fit = api.fitGeometry(640, 360, 512);
+assert.deepEqual({ x: fit.x, y: fit.y, width: fit.width, height: fit.height },
+  { x: 0, y: 112, width: 512, height: 288 });
+const fitPortrait = api.fitGeometry(360, 640, 256);
+assert.deepEqual({ x: fitPortrait.x, y: fitPortrait.y, width: fitPortrait.width, height: fitPortrait.height },
+  { x: 56, y: 0, width: 144, height: 256 });
+
+if (api.MAX_DURATION !== undefined) {
+  assert.equal(api.MAX_DURATION, 120);
+} else {
+  assert.fail('MAX_DURATION must be exported');
+}
+if (api.MAX_FRAMES !== undefined) {
+  assert.equal(api.MAX_FRAMES, 900);
+} else {
+  assert.fail('MAX_FRAMES must be exported');
+}
+
 const defaults = api.normalizeEditRequest({});
 assert.equal(defaults.start, 0);
 assert.equal(defaults.duration, 10);
 assert.equal(defaults.cropX, 0.5);
 assert.equal(defaults.zoom, 1);
+assert.equal(defaults.fit, true);
 assert.equal(defaults.volume, 1);
 assert.equal(defaults.side, 512);
 assert.equal(defaults.fps, 12);
 assert.equal(defaults.quality, 62);
 assert.equal(defaults.mute, false);
 
+const cropped = api.normalizeEditRequest({ fit: false });
+assert.equal(cropped.fit, false);
+
 const clamped = api.normalizeEditRequest({
   start: -4, duration: 999, crop: { x: 2, y: -1, zoom: 9 }, audioStart: -2,
   volume: 8, mute: 1, preset: 'high', side: 9999, fps: 0, quality: 300,
 });
 assert.equal(clamped.start, 0);
-assert.equal(clamped.duration, 60);
+assert.equal(clamped.duration, 120);
 assert.equal(clamped.cropX, 1);
 assert.equal(clamped.cropY, 0);
 assert.equal(clamped.zoom, 4);
@@ -115,6 +137,30 @@ assert.equal(override.cropX, 0.25);
 assert.equal(override.cropY, 0.75);
 assert.equal(override.zoom, 1.5);
 assert.equal(override.volume, 0.5);
+
+const highCandidates = api.qualityCandidates({ side: 512, fps: 15, quality: 78 });
+assert.deepEqual({ ...highCandidates[0] }, { side: 512, fps: 15, quality: 78 });
+assert.ok(highCandidates.some((c) => c.side === 512 && c.fps === 12 && c.quality === 62));
+assert.ok(highCandidates.some((c) => c.side === 384 && c.fps === 10 && c.quality === 55));
+const lowest = highCandidates[highCandidates.length - 1];
+assert.equal(lowest.side, 128);
+assert.equal(lowest.fps, 3);
+assert.equal(lowest.quality, 10);
+for (let index = 1; index < highCandidates.length; index += 1) {
+  const previous = highCandidates[index - 1];
+  const current = highCandidates[index];
+  assert.ok(previous.side >= current.side && previous.fps >= current.fps
+    && previous.quality >= current.quality, 'candidates must only decrease');
+}
+
+const compactCandidates = api.qualityCandidates({ side: 384, fps: 10, quality: 50 });
+assert.deepEqual({ ...compactCandidates[0] }, { side: 384, fps: 10, quality: 50 });
+assert.ok(compactCandidates.every((c) => c.side <= 384 && c.fps <= 10 && c.quality <= 50));
+assert.ok(compactCandidates.length > 4);
+
+const customCandidates = api.qualityCandidates({ side: 512, fps: 8, quality: 62 });
+assert.ok(customCandidates.every((c) => c.side <= 512 && c.fps <= 8 && c.quality <= 62));
+assert.ok(!customCandidates.some((c) => c.fps === 12));
 
 assert.equal(api.fmtTime(0), '0:00.0');
 assert.equal(api.fmtTime(65.25), '1:05.3');

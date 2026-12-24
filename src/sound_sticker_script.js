@@ -16,7 +16,28 @@
   const SAMPLE_RATE = 48000;
   const MAX_STICKER_BYTES = 950000;
   const MAX_AUDIO_BYTES = 1000000;
-  const MAX_FRAMES = 180;
+  const MAX_DURATION = 120;
+  const MAX_FRAMES = 900;
+
+  // Candidates tried in order until the animated WebP fits in the sticker
+  // budget: the requested preset first, then progressively smaller side,
+  // frame rate and quality down to the lowest quality this editor emits.
+  const QUALITY_LADDER = [
+    [512, 15, 78],
+    [512, 12, 62],
+    [448, 12, 56],
+    [384, 10, 55],
+    [384, 10, 45],
+    [320, 10, 45],
+    [256, 10, 45],
+    [256, 8, 40],
+    [192, 8, 38],
+    [192, 6, 30],
+    [160, 6, 26],
+    [128, 6, 22],
+    [128, 4, 15],
+    [128, 3, 10],
+  ];
 
   const PRESETS = {
     high: { label: 'High', side: 512, fps: 15, quality: 78 },
@@ -51,22 +72,59 @@
     };
   };
 
+  // Keeps the whole source visible inside the square sticker; the remaining
+  // space is filled with black bars. Used when the user does not crop.
+  const fitGeometry = (width, height, side) => {
+    const w = Math.max(0, Number(width) || 0);
+    const h = Math.max(0, Number(height) || 0);
+    const box = Math.max(1, Number(side) || 1);
+    if (w <= 0 || h <= 0) return { x: 0, y: 0, width: 0, height: 0 };
+    const scale = Math.min(box / w, box / h);
+    const drawWidth = w * scale;
+    const drawHeight = h * scale;
+    return {
+      x: (box - drawWidth) / 2,
+      y: (box - drawHeight) / 2,
+      width: drawWidth,
+      height: drawHeight,
+    };
+  };
+
   const valueInRange = (value, fallback, low, high) => {
     const number = Number(value);
     if (value === undefined || value === null || value === '' || !Number.isFinite(number)) return fallback;
     return Math.min(high, Math.max(low, number));
   };
 
+  const qualityCandidates = (edit) => {
+    const source = edit || {};
+    const base = {
+      side: Math.round(valueInRange(source.side, PRESETS.balanced.side, 128, 512)),
+      fps: Math.round(valueInRange(source.fps, PRESETS.balanced.fps, 1, 30)),
+      quality: Math.round(valueInRange(source.quality, PRESETS.balanced.quality, 1, 100)),
+    };
+    const candidates = [base];
+    for (const [side, fps, quality] of QUALITY_LADDER) {
+      if (side > base.side || fps > base.fps || quality > base.quality) continue;
+      if (side === base.side && fps === base.fps && quality === base.quality) continue;
+      if (candidates.some((c) => c.side === side && c.fps === fps && c.quality === quality)) continue;
+      candidates.push({ side, fps, quality });
+    }
+    return candidates;
+  };
+
   const normalizeEditRequest = (request) => {
     const input = request || {};
     const preset = PRESETS[input.preset] || PRESETS.balanced;
     const crop = input.crop || {};
+    const fitSource = input.fit !== undefined ? input.fit : crop.fit;
     return {
       start: valueInRange(input.start, 0, 0, 3600),
-      duration: valueInRange(input.duration, 10, 0.3, 60),
+      duration: valueInRange(input.duration, 10, 0.3, MAX_DURATION),
       cropX: valueInRange(input.cropX !== undefined ? input.cropX : crop.x, 0.5, 0, 1),
       cropY: valueInRange(input.cropY !== undefined ? input.cropY : crop.y, 0.5, 0, 1),
       zoom: valueInRange(input.zoom !== undefined ? input.zoom : crop.zoom, 1, 1, 4),
+      fit: fitSource === undefined ? true : Boolean(fitSource),
       audioStart: valueInRange(input.audioStart, 0, 0, 3600),
       volume: valueInRange(input.volume, 1, 0, 2),
       mute: Boolean(input.mute),
@@ -230,6 +288,14 @@
     const size = sourceSize(source);
     context.clearRect(0, 0, canvas.width, canvas.height);
     if (size.width <= 0 || size.height <= 0) return false;
+    if (crop && crop.fit) {
+      context.fillStyle = '#000';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      const fitted = fitGeometry(size.width, size.height, canvas.width);
+      context.drawImage(source, 0, 0, size.width, size.height,
+        fitted.x, fitted.y, fitted.width, fitted.height);
+      return true;
+    }
     const rect = crop
       ? cropGeometry(size.width, size.height, crop.zoom, crop.x, crop.y)
       : { x: 0, y: 0, size: Math.min(size.width, size.height) };
@@ -445,7 +511,7 @@
   // the browser-only fallback path. Returns an AudioBuffer of `seconds`.
   const editAudioBuffer = (buffer, edit, seconds) => {
     const context = new OfflineAudioContext(1, 1, SAMPLE_RATE);
-    const length = Math.max(1, Math.round(clamp(seconds, 0.3, 60) * SAMPLE_RATE));
+    const length = Math.max(1, Math.round(clamp(seconds, 0.3, MAX_DURATION) * SAMPLE_RATE));
     const output = context.createBuffer(1, length, SAMPLE_RATE);
     const channel = output.getChannelData(0);
     if (!edit.mute && buffer) {
@@ -714,8 +780,9 @@
   // Exposed for the Node-based format tests; not used by the page itself.
   API._internals = {
     buildAnimatedWebp, exifFor, oggOpus, oggPage, oggCrc, bytesToBase64,
-    concat, chunk, webpChunks, riff, clamp, cropGeometry, normalizeEditRequest,
-    fmtTime, PRESETS,
+    concat, chunk, webpChunks, riff, clamp, cropGeometry, fitGeometry,
+    qualityCandidates, normalizeEditRequest, fmtTime, PRESETS, MAX_DURATION,
+    MAX_FRAMES,
   };
 
   API.capabilities = () => ({
@@ -785,6 +852,7 @@
       side: edit.side,
       fps: edit.fps,
       quality: edit.quality,
+      fit: edit.fit,
     });
     const sendBytes = async (field, blob) => {
       const encoded = bytesToBase64(new Uint8Array(await blob.arrayBuffer()));
@@ -861,17 +929,12 @@
         }
         const edited = editAudioBuffer(audioBuffer, edit, seconds);
         oggBytes = await encodeOpus(edited);
-        const candidates = [
-          { side: edit.side, fps: edit.fps, quality: edit.quality / 100 },
-          { side: 512, fps: 12, quality: 0.62 },
-          { side: 384, fps: 10, quality: 0.55 },
-          { side: 256, fps: 10, quality: 0.45 },
-        ];
+        const candidates = qualityCandidates(edit);
         for (const candidate of candidates) {
           const frames = await captureFrames(visualBlob, visualBlob.type, {
-            side: candidate.side, fps: candidate.fps, quality: candidate.quality,
+            side: candidate.side, fps: candidate.fps, quality: candidate.quality / 100,
             start: edit.start, duration: seconds,
-            crop: { zoom: edit.zoom, x: edit.cropX, y: edit.cropY },
+            crop: { fit: edit.fit, zoom: edit.zoom, x: edit.cropX, y: edit.cropY },
           }, (done, total) => report('info', 'frames', { done, total }));
           if (!frames.length) throw new Error('No frames could be extracted');
           const metadata = await stickerMetadata(request.pack, request.author,
@@ -881,7 +944,7 @@
           webpBytes = null;
         }
         if (!webpBytes) {
-          throw new Error('The animation does not fit in 1 MB. Try a shorter duration or a smaller zoom.');
+          throw new Error('The animation does not fit in 1 MB even at the lowest quality. Try a shorter duration.');
         }
       }
       if (oggBytes.length > MAX_AUDIO_BYTES) throw new Error('The audio is too large for a sound sticker');
@@ -991,13 +1054,18 @@
     const previewBadge = element('div', { class: 'oz-preview-badge' });
     const previewHost = element('div', { class: 'oz-preview-host' },
       previewCanvas, previewHint, previewBadge);
+    const framingHint = element('div', { class: 'oz-hint' });
+    const framingSelect = element('select', { id: 'oxidezap-framing' },
+      element('option', { value: 'fit', text: 'Fit whole frame (no crop)' }),
+      element('option', { value: 'crop', text: 'Crop to square' }),
+    );
     const playButton = element('button', { class: 'oz-secondary', type: 'button', text: '▶ Preview' });
     const centerButton = element('button', { class: 'oz-secondary', type: 'button', text: 'Center crop' });
     const zoomRange = element('input', { type: 'range', id: 'oxidezap-zoom', min: '1', max: '3', step: '0.05', value: '1' });
     const zoomLabel = element('span', { class: 'oz-value', text: '1.00×' });
     const startRange = element('input', { type: 'range', id: 'oxidezap-start', min: '0', max: '0', step: '0.05', value: '0' });
     const startLabel = element('span', { class: 'oz-value', text: '0:00.0' });
-    const durationRange = element('input', { type: 'range', id: 'oxidezap-duration', min: '0.3', max: '60', step: '0.1', value: '10' });
+    const durationRange = element('input', { type: 'range', id: 'oxidezap-duration', min: '0.3', max: String(MAX_DURATION), step: '0.1', value: '10' });
     const durationLabel = element('span', { class: 'oz-value', text: '0:10.0' });
     const audioSourceSelect = element('select', { id: 'oxidezap-audio-source' },
       element('option', { value: 'video', text: 'Video sound' }),
@@ -1071,9 +1139,9 @@
 
     const visualMaxDuration = () => {
       if (state.visualKind === 'video' && state.visualDuration > 0) {
-        return Math.min(60, state.visualDuration);
+        return Math.min(MAX_DURATION, state.visualDuration);
       }
-      return 60;
+      return MAX_DURATION;
     };
 
     const drawPreview = () => {
@@ -1084,27 +1152,37 @@
       const width = state.sourceWidth || source.videoWidth || source.naturalWidth || 0;
       const height = state.sourceHeight || source.videoHeight || source.naturalHeight || 0;
       if (width > 0 && height > 0) {
-        const rect = cropGeometry(width, height, state.zoom, state.cropX, state.cropY);
         try {
-          context.drawImage(source, rect.x, rect.y, rect.size, rect.size,
-            0, 0, previewCanvas.width, previewCanvas.height);
+          if (state.fit) {
+            context.fillStyle = '#000';
+            context.fillRect(0, 0, previewCanvas.width, previewCanvas.height);
+            const fitted = fitGeometry(width, height, previewCanvas.width);
+            context.drawImage(source, 0, 0, width, height,
+              fitted.x, fitted.y, fitted.width, fitted.height);
+          } else {
+            const rect = cropGeometry(width, height, state.zoom, state.cropX, state.cropY);
+            context.drawImage(source, rect.x, rect.y, rect.size, rect.size,
+              0, 0, previewCanvas.width, previewCanvas.height);
+          }
         } catch (_error) { /* the frame is not ready yet */ }
       }
-      context.save();
-      context.strokeStyle = 'rgba(255,255,255,0.22)';
-      context.lineWidth = 1;
-      for (let line = 1; line < 3; line += 1) {
-        const at = Math.round((previewCanvas.width / 3) * line) + 0.5;
-        context.beginPath();
-        context.moveTo(at, 0);
-        context.lineTo(at, previewCanvas.height);
-        context.stroke();
-        context.beginPath();
-        context.moveTo(0, at);
-        context.lineTo(previewCanvas.width, at);
-        context.stroke();
+      if (!state.fit) {
+        context.save();
+        context.strokeStyle = 'rgba(255,255,255,0.22)';
+        context.lineWidth = 1;
+        for (let line = 1; line < 3; line += 1) {
+          const at = Math.round((previewCanvas.width / 3) * line) + 0.5;
+          context.beginPath();
+          context.moveTo(at, 0);
+          context.lineTo(at, previewCanvas.height);
+          context.stroke();
+          context.beginPath();
+          context.moveTo(0, at);
+          context.lineTo(previewCanvas.width, at);
+          context.stroke();
+        }
+        context.restore();
       }
-      context.restore();
       const time = state.visualKind === 'video' ? source.currentTime : 0;
       previewBadge.textContent = fmtTime(time)
         + (state.visualDuration > 0 ? ' / ' + fmtTime(state.visualDuration) : '');
@@ -1113,10 +1191,10 @@
     const syncControls = () => {
       const maxDuration = visualMaxDuration();
       const maxStart = state.visualKind === 'video' && state.visualDuration > 0
-        ? Math.max(0, Math.min(59.7, state.visualDuration - 0.3))
+        ? Math.max(0, Math.min(MAX_DURATION - 0.3, state.visualDuration - 0.3))
         : 0;
       state.start = clamp(state.start, 0, maxStart);
-      const remaining = Math.max(0.3, Math.min(maxDuration - state.start, 60));
+      const remaining = Math.max(0.3, Math.min(maxDuration - state.start, MAX_DURATION));
       state.duration = clamp(state.duration, 0.3, remaining);
       startRange.max = String(maxStart);
       startRange.value = String(state.start);
@@ -1125,6 +1203,12 @@
       durationRange.max = String(remaining);
       durationRange.value = String(state.duration);
       durationLabel.textContent = fmtTime(state.duration);
+      framingSelect.value = state.fit ? 'fit' : 'crop';
+      framingHint.textContent = state.fit
+        ? 'The whole frame is kept; black bars fill the square sticker.'
+        : 'Drag the preview to frame the square sticker.';
+      zoomRange.disabled = state.fit;
+      centerButton.disabled = state.fit;
       zoomRange.value = String(state.zoom);
       zoomLabel.textContent = state.zoom.toFixed(2) + '×';
       let audioMax = 0;
@@ -1313,10 +1397,10 @@
         video.addEventListener('loadedmetadata', () => {
           state.sourceWidth = video.videoWidth || 0;
           state.sourceHeight = video.videoHeight || 0;
-          const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 60;
+          const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : MAX_DURATION;
           state.visualDuration = duration;
           state.start = 0;
-          state.duration = Math.min(10, Math.min(60, duration));
+          state.duration = Math.min(MAX_DURATION, duration);
           syncControls();
           drawPreview();
         }, { once: true });
@@ -1334,7 +1418,7 @@
           state.sourceHeight = image.naturalHeight || 0;
           state.visualDuration = 0;
           state.start = 0;
-          state.duration = Math.min(state.duration, 60);
+          state.duration = Math.min(state.duration, MAX_DURATION);
           syncControls();
           drawPreview();
         }, { once: true });
@@ -1349,7 +1433,7 @@
 
     let drag = null;
     previewCanvas.addEventListener('pointerdown', (event) => {
-      if (!state.visualElement) return;
+      if (!state.visualElement || state.fit) return;
       if (previewCanvas.setPointerCapture) previewCanvas.setPointerCapture(event.pointerId);
       drag = { x: event.clientX, y: event.clientY, cropX: state.cropX, cropY: state.cropY };
       event.preventDefault();
@@ -1410,6 +1494,11 @@
       state.preset = PRESETS[qualitySelect.value] ? qualitySelect.value : 'balanced';
       syncControls();
     });
+    framingSelect.addEventListener('change', () => {
+      state.fit = framingSelect.value !== 'crop';
+      drawPreview();
+      syncControls();
+    });
     zoomRange.addEventListener('input', () => {
       state.zoom = clamp(Number(zoomRange.value) || 1, 1, 4);
       drawPreview();
@@ -1433,7 +1522,7 @@
     });
     durationRange.addEventListener('input', () => {
       stopPlayback();
-      state.duration = clamp(Number(durationRange.value) || 10, 0.3, 60);
+      state.duration = clamp(Number(durationRange.value) || 10, 0.3, MAX_DURATION);
       syncControls();
     });
     audioStartRange.addEventListener('input', () => {
@@ -1498,8 +1587,9 @@
       ),
       field('Visual (video, GIF or image)', visualInput),
       previewHost,
+      framingHint,
       element('div', { class: 'oz-row' }, playButton, centerButton),
-      element('div', { class: 'oz-hint', text: 'Drag the preview to frame the square sticker.' }),
+      field('Framing', framingSelect),
       field('Zoom', sliderRow(zoomRange, zoomLabel)),
       field('Timeline start', sliderRow(startRange, startLabel)),
       field('Duration', sliderRow(durationRange, durationLabel)),
@@ -1611,6 +1701,7 @@
         audioStart: state.audioStart,
         volume: state.volume,
         mute: state.audioSource === 'silent',
+        fit: state.fit,
         side: preset.side,
         fps: preset.fps,
         quality: preset.quality,

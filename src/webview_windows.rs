@@ -2489,13 +2489,27 @@ fn handle_ipc(
                     }
                 }
                 sound_stickers::PageMessage::ConvertChunk { id, field, data } => {
-                    if jobs.borrow_mut().add_chunk(&id, &field, &data).is_none() {
+                    let mut pending = jobs.borrow_mut();
+                    let failed =
+                        pending.is_pending(&id) && pending.add_chunk(&id, &field, &data).is_none();
+                    if failed {
+                        let _ = pending.finish(&id);
+                    }
+                    drop(pending);
+                    if failed {
                         warn!(
                             account_id,
                             id = %id,
                             field = %field,
                             "invalid sound sticker conversion chunk"
                         );
+                        let _ = commands.send(GtkCommand::StickerError {
+                            account_id: account_id.to_string(),
+                            id,
+                            message:
+                                "Could not receive the media file (it may be larger than 128 MB)."
+                                    .to_string(),
+                        });
                     }
                 }
                 sound_stickers::PageMessage::ConvertEnd { id } => {

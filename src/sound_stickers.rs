@@ -16,7 +16,7 @@ pub const INJECTED_SCRIPT: &str = include_str!("sound_sticker_script.js");
 /// UUID ids and 64 KiB base64 chunks; these limits leave headroom for normal
 /// use while bounding memory, disk and concurrent work from a hostile page.
 pub const MAX_PENDING_JOBS: usize = 8;
-pub const MAX_JOB_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_JOB_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_CHUNK_BASE64_BYTES: usize = 128 * 1024;
 pub const MAX_MESSAGE_BYTES: usize = 512 * 1024;
 const JOB_STALE_AFTER: Duration = Duration::from_secs(180);
@@ -28,6 +28,7 @@ pub const MAX_STICKER_BYTES: usize = 950_000;
 pub const MAX_AUDIO_BYTES: usize = 1_000_000;
 
 const MAX_START_SECONDS: f64 = 3600.0;
+pub const MAX_DURATION_SECONDS: f64 = 120.0;
 const MIN_SIDE: u32 = 128;
 const MAX_SIDE: u32 = 512;
 const MIN_FPS: u32 = 1;
@@ -36,6 +37,24 @@ const MIN_QUALITY: u32 = 1;
 const MAX_QUALITY: u32 = 100;
 const MAX_ZOOM: f64 = 4.0;
 const MAX_VOLUME: f64 = 2.0;
+
+/// Automatic compression ladder tried after the requested preset, from best
+/// to smallest. Every entry is non-increasing in side, frame rate and quality.
+const QUALITY_LADDER: [(u32, u32, u32); 13] = [
+    (512, 12, 62),
+    (448, 12, 56),
+    (384, 10, 55),
+    (384, 10, 45),
+    (320, 10, 45),
+    (256, 10, 45),
+    (256, 8, 40),
+    (192, 8, 38),
+    (192, 6, 30),
+    (160, 6, 26),
+    (128, 6, 22),
+    (128, 4, 15),
+    (128, 3, 10),
+];
 
 /// Edits made in the in-page sticker editor. Every field is clamped by
 /// [`EditSettings::sanitized`] before it reaches ffmpeg.
@@ -49,6 +68,9 @@ pub struct EditSettings {
     pub crop_y: f64,
     /// Crop zoom: 1 uses the largest square, 2 uses half of that square.
     pub zoom: f64,
+    /// Keep the whole visual inside the square sticker (black bars) instead
+    /// of cropping it to a square.
+    pub fit: bool,
     /// Start offset into the audio track, in seconds.
     pub audio_start: f64,
     /// Audio gain multiplier, 0 = silent, 1 = original, 2 = +6 dB.
@@ -70,6 +92,7 @@ impl Default for EditSettings {
             crop_x: 0.5,
             crop_y: 0.5,
             zoom: 1.0,
+            fit: true,
             audio_start: 0.0,
             volume: 1.0,
             mute: false,
@@ -268,6 +291,10 @@ impl ConversionJobs {
     pub fn finish(&mut self, id: &str) -> Option<ConversionJob> {
         self.jobs.remove(id)
     }
+
+    pub fn is_pending(&self, id: &str) -> bool {
+        self.jobs.contains_key(id)
+    }
 }
 
 #[cfg(test)]
@@ -311,6 +338,10 @@ fn edit_from(value: &Value) -> EditSettings {
         crop_x: number(value, "cropX", defaults.crop_x),
         crop_y: number(value, "cropY", defaults.crop_y),
         zoom: number(value, "zoom", defaults.zoom),
+        fit: value
+            .get("fit")
+            .and_then(Value::as_bool)
+            .unwrap_or(defaults.fit),
         audio_start: number(value, "audioStart", defaults.audio_start),
         volume: number(value, "volume", defaults.volume),
         mute: value
@@ -377,6 +408,13 @@ fn is_image(mime: &str, ext: &str) -> bool {
 }
 
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_FFMPEG_TIMEOUT_SECONDS: f64 = 180.0;
+
+/// Long clips need more than the base timeout; short ones keep 30 seconds.
+fn ffmpeg_timeout(seconds: f64) -> Duration {
+    let scaled = Duration::from_secs_f64((seconds.max(1.0) * 1.5).min(MAX_FFMPEG_TIMEOUT_SECONDS));
+    FFMPEG_TIMEOUT.max(scaled)
+}
 
 /// Asks ffmpeg whether `path` has an audio stream. The probe maps the first
 /// audio stream into a zero-length null output, so it never decodes media.
@@ -393,7 +431,7 @@ fn has_audio_stream(path: &Path) -> bool {
     command.status().is_ok_and(|status| status.success())
 }
 
-fn run_ffmpeg(args: &[String]) -> Result<()> {
+fn run_ffmpeg(args: &[String], timeout: Duration) -> Result<()> {
     let mut command = Command::new("ffmpeg");
     command
         .args(args)
@@ -408,16 +446,13 @@ fn run_ffmpeg(args: &[String]) -> Result<()> {
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < FFMPEG_TIMEOUT => {
+            Ok(None) if started.elapsed() < timeout => {
                 std::thread::sleep(Duration::from_millis(25));
             }
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                bail!(
-                    "ffmpeg timed out after {} seconds",
-                    FFMPEG_TIMEOUT.as_secs()
-                );
+                bail!("ffmpeg timed out after {} seconds", timeout.as_secs());
             }
             Err(error) => {
                 let _ = child.kill();
@@ -495,10 +530,16 @@ fn seconds_arg(value: f64) -> String {
     format!("{value:.3}")
 }
 
-/// Builds the crop/scale/fps filter shared by every visual preset. The crop
-/// keeps a square of `min(iw, ih) / zoom` pixels positioned by the normalized
-/// focus point (`crop_x`, `crop_y`), so the result is never stretched.
+/// Builds the crop or fit filter shared by every visual preset. Crop keeps a
+/// square of `min(iw, ih) / zoom` pixels positioned by the normalized focus
+/// point (`crop_x`, `crop_y`). Fit keeps the whole frame inside the square and
+/// pads the remaining bars with black.
 pub fn visual_filter(edit: &EditSettings, side: u32, fps: u32) -> String {
+    if edit.fit {
+        return format!(
+            "scale={side}:{side}:force_original_aspect_ratio=decrease:flags=lanczos,pad={side}:{side}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps}"
+        );
+    }
     let zoom = edit.zoom.clamp(1.0, MAX_ZOOM);
     let cx = edit.crop_x.clamp(0.0, 1.0);
     let cy = edit.crop_y.clamp(0.0, 1.0);
@@ -614,17 +655,17 @@ fn audio_args(
 
 /// Preset ladder tried until the WebP fits the sound sticker byte budget.
 /// Starts with the user's chosen output quality and only lowers side, fps or
-/// quality afterwards.
+/// quality afterwards, down to 128 px / 3 fps / quality 10 for heavy videos.
 pub fn quality_candidates(edit: &EditSettings) -> Vec<(u32, u32, u32)> {
     let edit = edit.clone().sanitized();
     let requested = (edit.side, edit.fps, edit.quality);
     let mut candidates = vec![requested];
-    for preset in [(512, 12, 62), (384, 10, 55), (256, 10, 45), (192, 8, 38)] {
-        if preset.0 > edit.side || candidates.contains(&preset) {
+    for preset in QUALITY_LADDER {
+        if preset.0 > edit.side || preset.1 > edit.fps || preset.2 > edit.quality {
             continue;
         }
         let lower = preset.0 < edit.side || preset.1 < edit.fps || preset.2 < edit.quality;
-        if lower {
+        if lower && !candidates.contains(&preset) {
             candidates.push(preset);
         }
     }
@@ -647,10 +688,11 @@ pub fn convert(job: &ConversionJob) -> Result<ConvertedMedia> {
     fs::write(&visual_path, &job.visual)?;
 
     let seconds = if job.seconds.is_finite() {
-        job.seconds.clamp(0.3, 60.0)
+        job.seconds.clamp(0.3, MAX_DURATION_SECONDS)
     } else {
         10.0
     };
+    let timeout = ffmpeg_timeout(seconds);
     let edit = job.edit.clone().sanitized();
     let webp_path = dir.join("sticker.webp");
     let mut sticker_bytes = None;
@@ -666,7 +708,7 @@ pub fn convert(job: &ConversionJob) -> Result<ConvertedMedia> {
             quality,
             &webp_path,
         );
-        run_ffmpeg(&args)?;
+        run_ffmpeg(&args, timeout)?;
         let bytes = fs::read(&webp_path)?;
         if bytes.len() <= MAX_STICKER_BYTES {
             sticker_bytes = Some(bytes);
@@ -674,7 +716,9 @@ pub fn convert(job: &ConversionJob) -> Result<ConvertedMedia> {
         }
     }
     let Some(webp) = sticker_bytes else {
-        bail!("The animation does not fit in 1 MB. Try a shorter duration or a smaller zoom.");
+        bail!(
+            "The animation does not fit in 1 MB even at the lowest quality. Try a shorter duration."
+        );
     };
 
     let audio_path = if job.audio.is_empty() {
@@ -706,7 +750,7 @@ pub fn convert(job: &ConversionJob) -> Result<ConvertedMedia> {
         &edit,
         &m4a_path,
     );
-    run_ffmpeg(&audio)?;
+    run_ffmpeg(&audio, timeout)?;
     let audio_bytes = fs::read(&m4a_path)?;
     if audio_bytes.len() > MAX_AUDIO_BYTES {
         bail!("The audio is too large for a sound sticker");
@@ -908,7 +952,7 @@ mod tests {
 
     #[test]
     fn convert_begin_carries_sanitized_edit_fields() {
-        let raw = r#"{"kind":"convert-begin","id":"x1","visualName":"clip.mp4","seconds":4,"start":2.5,"cropX":0.25,"cropY":0.75,"zoom":2,"audioStart":1.25,"volume":1.5,"mute":true,"side":384,"fps":15,"quality":78}"#;
+        let raw = r#"{"kind":"convert-begin","id":"x1","visualName":"clip.mp4","seconds":4,"start":2.5,"cropX":0.25,"cropY":0.75,"zoom":2,"fit":false,"audioStart":1.25,"volume":1.5,"mute":true,"side":384,"fps":15,"quality":78}"#;
         let Some(PageMessage::ConvertBegin { edit, .. }) = parse_message(raw) else {
             panic!("expected a convert-begin message");
         };
@@ -919,6 +963,7 @@ mod tests {
                 crop_x: 0.25,
                 crop_y: 0.75,
                 zoom: 2.0,
+                fit: false,
                 audio_start: 1.25,
                 volume: 1.5,
                 mute: true,
@@ -947,6 +992,7 @@ mod tests {
         assert_eq!(edit.side, MAX_SIDE);
         assert_eq!(edit.fps, MIN_FPS);
         assert_eq!(edit.quality, MAX_QUALITY);
+        assert!(edit.fit);
     }
 
     #[test]
@@ -955,6 +1001,7 @@ mod tests {
             crop_x: 0.25,
             crop_y: 0.75,
             zoom: 2.0,
+            fit: false,
             ..EditSettings::default()
         };
         let filter = visual_filter(&edit, 512, 15);
@@ -963,12 +1010,31 @@ mod tests {
         assert!(filter.contains("(ih-oh)*0.7500"), "{filter}");
         assert!(filter.contains("scale=512:512:flags=lanczos"), "{filter}");
         assert!(filter.ends_with("fps=15"), "{filter}");
-        let centered = visual_filter(&EditSettings::default(), 384, 10);
+        let centered = visual_filter(
+            &EditSettings {
+                fit: false,
+                ..EditSettings::default()
+            },
+            384,
+            10,
+        );
         assert!(centered.contains("(iw-ow)*0.5000"), "{centered}");
         assert!(
             centered.contains("scale=384:384:flags=lanczos"),
             "{centered}"
         );
+
+        let fitted = visual_filter(&EditSettings::default(), 320, 8);
+        assert!(
+            fitted.contains("scale=320:320:force_original_aspect_ratio=decrease:flags=lanczos"),
+            "{fitted}"
+        );
+        assert!(
+            fitted.contains("pad=320:320:(ow-iw)/2:(oh-ih)/2:color=black"),
+            "{fitted}"
+        );
+        assert!(fitted.ends_with("fps=8"), "{fitted}");
+        assert!(!fitted.contains("crop="), "{fitted}");
     }
 
     #[test]
@@ -1064,7 +1130,11 @@ mod tests {
         assert_eq!(high[0], (512, 15, 78));
         assert!(high.contains(&(512, 12, 62)));
         assert!(high.contains(&(384, 10, 55)));
-        assert!(high.last().is_some_and(|preset| preset.0 <= 512));
+        assert!(high.contains(&(128, 3, 10)));
+        assert!(high.last().is_some_and(|preset| *preset == (128, 3, 10)));
+        assert!(high.windows(2).all(|pair| {
+            pair[0].0 >= pair[1].0 && pair[0].1 >= pair[1].1 && pair[0].2 >= pair[1].2
+        }));
 
         let compact = quality_candidates(&EditSettings {
             side: 256,
@@ -1073,7 +1143,28 @@ mod tests {
             ..EditSettings::default()
         });
         assert_eq!(compact[0], (256, 10, 45));
-        assert!(compact.iter().all(|preset| preset.0 <= 256));
+        assert!(
+            compact
+                .iter()
+                .all(|preset| preset.0 <= 256 && preset.1 <= 10 && preset.2 <= 45)
+        );
+        assert!(compact.len() > 4);
+
+        let custom = quality_candidates(&EditSettings {
+            side: 512,
+            fps: 8,
+            quality: 62,
+            ..EditSettings::default()
+        });
+        assert!(custom.iter().all(|preset| preset.1 <= 8 && preset.2 <= 62));
+        assert!(!custom.iter().any(|preset| preset.1 > 8));
+    }
+
+    #[test]
+    fn ffmpeg_timeout_grows_with_duration_up_to_the_cap() {
+        assert_eq!(ffmpeg_timeout(5.0), FFMPEG_TIMEOUT);
+        assert_eq!(ffmpeg_timeout(60.0), Duration::from_secs(90));
+        assert_eq!(ffmpeg_timeout(500.0), Duration::from_secs(180));
     }
 
     #[test]
@@ -1127,6 +1218,7 @@ mod tests {
                 crop_x: 0.25,
                 crop_y: 0.75,
                 zoom: 2.0,
+                fit: false,
                 audio_start: 0.25,
                 volume: 0.5,
                 mute: false,

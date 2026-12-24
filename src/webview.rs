@@ -1964,9 +1964,21 @@ fn connect_sound_sticker_script(
                 }
             }
             sound_stickers::PageMessage::ConvertChunk { id, field, data } => {
-                if jobs.borrow_mut().add_chunk(&id, &field, &data).is_none() {
+                let mut pending = jobs.borrow_mut();
+                let failed =
+                    pending.is_pending(&id) && pending.add_chunk(&id, &field, &data).is_none();
+                if failed {
+                    let _ = pending.finish(&id);
+                }
+                drop(pending);
+                if failed {
                     warn!(account_id = %script_account, id = %id, field = %field,
                         "invalid sound sticker conversion chunk");
+                    deliver_sticker_error(
+                        &webview,
+                        &id,
+                        "Could not receive the media file (it may be larger than 128 MB).",
+                    );
                 }
             }
             sound_stickers::PageMessage::ConvertEnd { id } => {

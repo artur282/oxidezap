@@ -63,6 +63,9 @@ jobs:
       - name: Run tests
         run: cargo nextest run
 
+      - name: Test sound sticker script
+        run: node scripts/test-sound-sticker-script.mjs
+
       - name: Build optimized binary
         run: cargo build --profile ci-release
 
