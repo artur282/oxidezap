@@ -355,6 +355,8 @@ fn parse_dnd(value: &str) -> Result<DndMode, String> {
 fn main() -> Result<()> {
     #[cfg(target_os = "windows")]
     attach_parent_console();
+    #[cfg(target_os = "windows")]
+    updates::cleanup_stale_update_backups();
     restrict_process_umask();
 
     // WhatsApp Web's calling stack needs SharedArrayBuffer. JavaScriptCore

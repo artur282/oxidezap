@@ -151,7 +151,10 @@ jobs:
           cp target/release/oxidezap.exe "dist/${name}/oxidezap.exe"
           cp target/release/oxidezap.exe "dist/${name}.exe"
           cp README.md LICENSE "dist/${name}/"
-          powershell -NoProfile -Command "Compress-Archive -Path 'dist/${name}' -DestinationPath 'dist/${name}.zip'"
+          # Windows bsdtar stores forward-slash entry names; Windows PowerShell
+          # 5.1 Compress-Archive wrote backslashes, which the updater cannot
+          # look up as `<stem>/oxidezap.exe`.
+          /c/Windows/System32/tar.exe -a -c -f "dist/${name}.zip" -C dist "${name}"
 
       - name: Install Inno Setup
         shell: pwsh

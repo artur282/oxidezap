@@ -1043,6 +1043,7 @@ fn with_temp_executable(
     match fs::rename(&temporary, destination) {
         Ok(()) => {
             let _ = fs::remove_file(&backup);
+            remove_stale_update_backups(directory);
             Ok(())
         }
         Err(_) => {
@@ -1116,6 +1117,48 @@ fn extract_binary_to_executable(
     Ok(())
 }
 
+/// Zip archives created by some Windows tools store entry names with
+/// backslashes; normalize them to the forward slashes of the zip spec.
+fn normalize_zip_entry_name(name: &str) -> String {
+    name.replace('\\', "/").trim_start_matches("./").to_string()
+}
+
+/// Temporary names used while replacing a running Windows executable.
+fn is_stale_update_backup(name: &str) -> bool {
+    name.starts_with(".oxidezap-old-")
+        && name.ends_with(".exe")
+        && !name.contains('/')
+        && !name.contains('\\')
+}
+
+/// Removes leftover `.oxidezap-old-*.exe` backups in `directory`. A backup
+/// that is still the running executable cannot be removed yet.
+fn remove_stale_update_backups(directory: &Path) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if is_stale_update_backup(name) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Cleans up old executable backups left by previous updates. Called once at
+/// startup on Windows.
+pub fn cleanup_stale_update_backups() {
+    #[cfg(target_os = "windows")]
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(directory) = executable.parent()
+    {
+        remove_stale_update_backups(directory);
+    }
+}
+
 /// Extracts `<stem>/oxidezap.exe` from the release zip into the replacement
 /// executable. The member is bounded and must carry the PE `MZ` magic.
 #[cfg(target_os = "windows")]
@@ -1127,8 +1170,14 @@ fn extract_binary_to_executable(
     let file = fs::File::open(archive).map_err(|_| InstallFailure::Extract)?;
     let mut archive = zip::ZipArchive::new(file).map_err(|_| InstallFailure::Extract)?;
     let member = format!("{stem}/oxidezap.exe");
+    let entry_name = archive
+        .file_names()
+        .filter_map(|name| name.ok())
+        .find(|name| normalize_zip_entry_name(name).eq_ignore_ascii_case(&member))
+        .map(|name| name.into_owned())
+        .ok_or(InstallFailure::Extract)?;
     let mut entry = archive
-        .by_name(&member)
+        .by_name(&entry_name)
         .map_err(|_| InstallFailure::Extract)?;
     if entry.size() > MAX_ASSET_BYTES {
         return Err(InstallFailure::Extract);
@@ -1986,5 +2035,36 @@ mod tests {
     #[test]
     fn the_embedded_release_public_key_decodes() {
         assert!(minisign_verify::PublicKey::from_base64(MINISIGN_PUBLIC_KEY).is_ok());
+    }
+
+    #[test]
+    fn zip_entry_names_are_normalized_to_forward_slashes() {
+        assert_eq!(
+            normalize_zip_entry_name("oxidezap-v1.2.3-x86_64-windows\\oxidezap.exe"),
+            "oxidezap-v1.2.3-x86_64-windows/oxidezap.exe"
+        );
+        assert_eq!(
+            normalize_zip_entry_name("./oxidezap-v1.2.3-x86_64-windows/oxidezap.exe"),
+            "oxidezap-v1.2.3-x86_64-windows/oxidezap.exe"
+        );
+        assert!(
+            normalize_zip_entry_name("OXIDEZAP-v1.2.3-x86_64-windows\\OxideZap.exe")
+                .eq_ignore_ascii_case("oxidezap-v1.2.3-x86_64-windows/oxidezap.exe")
+        );
+    }
+
+    #[test]
+    fn stale_update_backups_are_pruned_without_touching_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join(".oxidezap-old-1234.exe");
+        std::fs::write(&stale, b"old").unwrap();
+        let temporary = dir.path().join(".oxidezap-update-5678.exe");
+        std::fs::write(&temporary, b"new").unwrap();
+        assert!(is_stale_update_backup(".oxidezap-old-1234.exe"));
+        assert!(!is_stale_update_backup(".oxidezap-update-5678.exe"));
+        assert!(!is_stale_update_backup("oxidezap.exe"));
+        remove_stale_update_backups(dir.path());
+        assert!(!stale.exists());
+        assert!(temporary.exists());
     }
 }
