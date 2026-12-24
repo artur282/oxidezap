@@ -52,17 +52,18 @@ jobs:
         run: |
           set -eu
           name="oxidezap-${GITHUB_REF_NAME}-x86_64-linux"
-          mkdir -p "dist/${name}/packaging" "dist/${name}/assets" "dist/${name}/scripts"
-          cp target/release/oxidezap "dist/${name}/oxidezap"
-          cp README.md LICENSE install.sh "dist/${name}/"
-          cp scripts/oxidezap-webrtc.sh "dist/${name}/scripts/"
-          chmod +x "dist/${name}/oxidezap" "dist/${name}/install.sh" \
-            "dist/${name}/scripts/oxidezap-webrtc.sh"
+          root="oxidezap-${GITHUB_REF_NAME}"
+          mkdir -p "dist/${root}/packaging" "dist/${root}/assets" "dist/${root}/scripts"
+          cp target/release/oxidezap "dist/${root}/oxidezap"
+          cp README.md LICENSE install.sh "dist/${root}/"
+          cp scripts/oxidezap-webrtc.sh "dist/${root}/scripts/"
+          chmod +x "dist/${root}/oxidezap" "dist/${root}/install.sh" \
+            "dist/${root}/scripts/oxidezap-webrtc.sh"
           cp packaging/io.github.artur282.OxideZap.desktop \
-            packaging/oxidezap.metainfo.xml "dist/${name}/packaging/"
+            packaging/oxidezap.metainfo.xml "dist/${root}/packaging/"
           cp assets/oxidezap.svg assets/oxidezap-64.png assets/oxidezap-128.png \
-            assets/oxidezap-256.png assets/oxidezap-512.png "dist/${name}/assets/"
-          tar -czf "dist/${name}.tar.gz" -C dist "${name}"
+            assets/oxidezap-256.png assets/oxidezap-512.png "dist/${root}/assets/"
+          tar -czf "dist/${name}.tar.gz" -C dist "${root}"
 
       - name: Upload release archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -104,17 +105,18 @@ jobs:
         run: |
           set -eu
           name="oxidezap-${GITHUB_REF_NAME}-aarch64-linux"
-          mkdir -p "dist/${name}/packaging" "dist/${name}/assets" "dist/${name}/scripts"
-          cp target/release/oxidezap "dist/${name}/oxidezap"
-          cp README.md LICENSE install.sh "dist/${name}/"
-          cp scripts/oxidezap-webrtc.sh "dist/${name}/scripts/"
-          chmod +x "dist/${name}/oxidezap" "dist/${name}/install.sh" \
-            "dist/${name}/scripts/oxidezap-webrtc.sh"
+          root="oxidezap-${GITHUB_REF_NAME}"
+          mkdir -p "dist/${root}/packaging" "dist/${root}/assets" "dist/${root}/scripts"
+          cp target/release/oxidezap "dist/${root}/oxidezap"
+          cp README.md LICENSE install.sh "dist/${root}/"
+          cp scripts/oxidezap-webrtc.sh "dist/${root}/scripts/"
+          chmod +x "dist/${root}/oxidezap" "dist/${root}/install.sh" \
+            "dist/${root}/scripts/oxidezap-webrtc.sh"
           cp packaging/io.github.artur282.OxideZap.desktop \
-            packaging/oxidezap.metainfo.xml "dist/${name}/packaging/"
+            packaging/oxidezap.metainfo.xml "dist/${root}/packaging/"
           cp assets/oxidezap.svg assets/oxidezap-64.png assets/oxidezap-128.png \
-            assets/oxidezap-256.png assets/oxidezap-512.png "dist/${name}/assets/"
-          tar -czf "dist/${name}.tar.gz" -C dist "${name}"
+            assets/oxidezap-256.png assets/oxidezap-512.png "dist/${root}/assets/"
+          tar -czf "dist/${name}.tar.gz" -C dist "${root}"
 
       - name: Upload release archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -147,14 +149,16 @@ jobs:
         run: |
           set -eu
           name="oxidezap-${GITHUB_REF_NAME}-x86_64-windows"
-          mkdir -p "dist/${name}"
-          cp target/release/oxidezap.exe "dist/${name}/oxidezap.exe"
+          # The updater extracts `<oxidezap-<tag>>/oxidezap.exe`, so the
+          # archive root uses the tag without the architecture suffix.
+          root="oxidezap-${GITHUB_REF_NAME}"
+          mkdir -p "dist/${root}"
+          cp target/release/oxidezap.exe "dist/${root}/oxidezap.exe"
           cp target/release/oxidezap.exe "dist/${name}.exe"
-          cp README.md LICENSE "dist/${name}/"
+          cp README.md LICENSE "dist/${root}/"
           # Windows bsdtar stores forward-slash entry names; Windows PowerShell
-          # 5.1 Compress-Archive wrote backslashes, which the updater cannot
-          # look up as `<stem>/oxidezap.exe`.
-          /c/Windows/System32/tar.exe -a -c -f "dist/${name}.zip" -C dist "${name}"
+          # 5.1 Compress-Archive wrote backslashes.
+          /c/Windows/System32/tar.exe -a -c -f "dist/${name}.zip" -C dist "${root}"
 
       - name: Install Inno Setup
         shell: pwsh

@@ -1878,7 +1878,7 @@ mod tests {
     #[test]
     fn the_binary_is_extracted_from_the_named_tarball_member() {
         let dir = tempfile::tempdir().unwrap();
-        let stem = "oxidezap-v0.2.0-x86_64-linux";
+        let stem = "oxidezap-v0.2.0";
         let root = dir.path().join(stem);
         std::fs::create_dir_all(&root).unwrap();
         let payload = b"\x7fELFseven";
